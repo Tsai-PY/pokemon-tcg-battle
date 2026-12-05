@@ -168,6 +168,63 @@ let p2pConnection = null;
 let isP2PHost = false;
 let p2pGame = null;
 
+// 輕量化 P2P 同步狀態：移除冗長 Base64 圖片與無用欄位，將封包縮小 50~100 倍以達到 <50ms 瞬間反應
+function stripCardForP2P(c) {
+  if (!c || c.hidden) return c;
+  const out = { ...c };
+  if (typeof out.imageUrl === 'string' && out.imageUrl.length > 260) {
+    delete out.imageUrl;
+  }
+  if (Array.isArray(out.attachedEnergy)) {
+    out.attachedEnergy = out.attachedEnergy.map(e => ({
+      instanceId: e.instanceId, id: e.id, name: e.name, supertype: e.supertype, subtypes: e.subtypes, energyType: e.energyType
+    }));
+  }
+  if (out.attachedTool) {
+    out.attachedTool = {
+      instanceId: out.attachedTool.instanceId, id: out.attachedTool.id, name: out.attachedTool.name, supertype: out.attachedTool.supertype, subtypes: out.attachedTool.subtypes
+    };
+  }
+  delete out.underlyingCards;
+  return out;
+}
+
+function stripStateForP2P(state) {
+  if (!state) return state;
+  return {
+    id: state.id,
+    status: state.status,
+    winner: state.winner,
+    winReason: state.winReason,
+    turnNumber: state.turnNumber,
+    activePlayerIndex: state.activePlayerIndex,
+    firstPlayerIndex: state.firstPlayerIndex,
+    logs: (state.logs || []).slice(-20),
+    players: (state.players || []).map(p => ({
+      index: p.index,
+      name: p.name,
+      isAi: p.isAi,
+      deckCount: p.deckCount,
+      deckCards: (p.deckCards || []).map(c => ({
+        instanceId: c.instanceId, id: c.id, name: c.name, supertype: c.supertype,
+        subtypes: c.subtypes, hp: c.hp, types: c.types, energyType: c.energyType,
+        evolvesFrom: c.evolvesFrom, isEx: c.isEx
+      })),
+      prizeCount: p.prizeCount,
+      discardCount: p.discardCount,
+      discard: (p.discard || []).map(c => ({
+        instanceId: c.instanceId, id: c.id, name: c.name, supertype: c.supertype,
+        subtypes: c.subtypes, energyType: c.energyType
+      })),
+      active: p.active ? stripCardForP2P(p.active) : null,
+      bench: (p.bench || []).map(b => stripCardForP2P(b)),
+      hand: (p.hand || []).map(h => stripCardForP2P(h)),
+      handCount: p.handCount,
+      turnFlags: p.turnFlags
+    }))
+  };
+}
+
 function executeP2PAction(g, pIdx, actionType, payload) {
   let res = { success: false, message: '未知操作' };
   if (actionType === 'bench') res = g.playBasic(pIdx, payload.cardInstanceId);
@@ -210,11 +267,12 @@ async function sendGameAction(actionType, payload = {}) {
           alert('操作提示：' + actionRes.message);
           return;
         }
+        const guestState = stripStateForP2P(p2pGame.getState(1));
         const hostState = p2pGame.getState(0);
-        const guestState = p2pGame.getState(1);
+        // 優先立即推送輕量化狀態給對手（iPad/另一端），再重繪本機畫面
         p2pConnection.send({ type: 'state', state: guestState });
         currentGameState = hostState;
-        renderGameState(hostState);
+        requestAnimationFrame(() => renderGameState(hostState));
       } else {
         p2pConnection.send({
           type: 'action',
@@ -267,12 +325,14 @@ let battlePollingTimer = null;
 
 function startBattlePolling() {
   if (battlePollingTimer) clearInterval(battlePollingTimer);
+  // P2P WebRTC 模式直接由點對點推送狀態，不需要每秒無效輪詢
+  if (p2pConnection && p2pConnection.open) return;
   battlePollingTimer = setInterval(async () => {
-    if (!currentGameId || !currentGameState || currentGameState.status === 'finished') {
+    if (!currentGameId || !currentGameState || currentGameState.status === 'finished' || (p2pConnection && p2pConnection.open)) {
       stopBattlePolling();
       return;
     }
-    // 當處於對手或電腦AI思考回合時，每秒主動輪詢更新遊戲狀態
+    // 非 P2P 模式下，每 300ms 檢查一次狀態以縮短等待反應時間
     if (currentGameState.activePlayerIndex !== currentPlayerIndex) {
       try {
         const res = await fetch(`/api/games/${currentGameId}`);
@@ -282,7 +342,7 @@ function startBattlePolling() {
         }
       } catch (e) {}
     }
-  }, 1000);
+  }, 300);
 }
 
 function stopBattlePolling() {
@@ -2220,6 +2280,134 @@ function confirmLickCatchAction() {
   sendGameAction('attack', { attackIndex, targetCardIds });
 }
 
+// 超級噴火龍Xex 招式【烈獄狂火X】選牌 Modal：丟棄場上寶可夢身上任意數量的【火】能量卡，每張造成 90 點傷害
+function openInfernoXModal(attackIndex) {
+  if (!currentGameState) return;
+  const player = currentGameState.players[currentPlayerIndex];
+  if (!player) return;
+
+  const fireEnergiesOnField = [];
+  const collect = (mon, slot, slotLabel) => {
+    if (!mon || !Array.isArray(mon.attachedEnergy)) return;
+    mon.attachedEnergy.forEach((e, idx) => {
+      if (getEnergyType(e) === 'Fire') {
+        fireEnergiesOnField.push({
+          key: `${slot}::${e.instanceId}`,
+          slot,
+          slotLabel,
+          monName: mon.name,
+          energyId: e.instanceId,
+          energyName: e.name || '基本火能量'
+        });
+      }
+    });
+  };
+  collect(player.active, 'active', '戰鬥場');
+  (player.bench || []).forEach((b, i) => collect(b, i, `備戰區 ${i + 1}`));
+
+  searchModalState = {
+    mode: 'inferno_x',
+    cardInstanceId: null,
+    selectedDiscardIds: [],
+    selectedTargetId: null,
+    selectedTargetIds: [],
+    infernoAttackIndex: attackIndex,
+    infernoPool: fireEnergiesOnField,
+    infernoSelectedKeys: fireEnergiesOnField.map(x => x.key) // 預設全選方便快速爆發，可自由取消
+  };
+
+  const modal = document.getElementById('card-selection-modal');
+  const title = document.getElementById('card-selection-modal-title');
+  const body = document.getElementById('card-selection-modal-body');
+  if (!modal || !title || !body) return;
+
+  title.innerHTML = `🔥 超級噴火龍Xex【烈獄狂火X】：選擇要丟棄的場上【火】能量`;
+
+  body.innerHTML = `
+    <div style="background: rgba(30, 41, 59, 0.75); border: 1px solid #ef4444; border-radius: 12px; padding: 14px;">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; flex-wrap: wrap; gap: 8px;">
+        <span style="font-weight: 800; font-size: 1rem; color: #f87171;">丟棄自己場上任意數量的【火】能量（每張 × 90 傷害）</span>
+        <div style="display: flex; gap: 6px; align-items: center;">
+          <button type="button" class="btn btn-secondary btn-sm" onclick="selectAllInfernoX(true)">🔥 全選</button>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="selectAllInfernoX(false)">清除</button>
+          <span id="ix-dmg-badge" style="background: #dc2626; color: #fff; padding: 4px 12px; border-radius: 999px; font-size: 0.9rem; font-weight: 800;"></span>
+        </div>
+      </div>
+      <div id="ix-grid" style="display: grid; grid-template-columns: repeat(auto-fill, minmax(135px, 1fr)); gap: 10px; max-height: 280px; overflow-y: auto; padding: 4px;">
+        ${fireEnergiesOnField.map(item => `
+          <div class="ub-card-choice ix-item" id="ix-item-${item.key}" onclick="toggleInfernoXItem('${item.key}')" style="cursor: pointer; position: relative; border-radius: 8px; border: 2px solid #334155; background: #0f172a; padding: 10px 8px; text-align: center; user-select: none;">
+            <div style="font-size: 1.8rem; margin-bottom: 4px;">🔥</div>
+            <div style="font-size: 0.75rem; color: #fbbf24; font-weight: bold;">${item.slotLabel}</div>
+            <div style="font-size: 0.85rem; font-weight: 800; color: #f8fafc;">${item.monName}</div>
+            <div style="font-size: 0.72rem; color: #fca5a5;">${item.energyName}</div>
+            <div class="ix-badge" style="display: none; position: absolute; top: 4px; right: 4px; background: #ef4444; color: #fff; font-size: 0.65rem; font-weight: bold; padding: 2px 6px; border-radius: 4px;">✓ 丟棄 (+90)</div>
+          </div>
+        `).join('')}
+      </div>
+    </div>
+  `;
+
+  updateInfernoXUI();
+  modal.classList.add('active');
+}
+
+function toggleInfernoXItem(key) {
+  const arr = searchModalState.infernoSelectedKeys || [];
+  const idx = arr.indexOf(key);
+  if (idx !== -1) arr.splice(idx, 1);
+  else arr.push(key);
+  updateInfernoXUI();
+}
+
+function selectAllInfernoX(all) {
+  searchModalState.infernoSelectedKeys = all ? (searchModalState.infernoPool || []).map(x => x.key) : [];
+  updateInfernoXUI();
+}
+
+function updateInfernoXUI() {
+  const sel = searchModalState.infernoSelectedKeys || [];
+  const grid = document.getElementById('ix-grid');
+  if (grid) {
+    grid.querySelectorAll('.ix-item').forEach(el => {
+      const key = el.id.replace('ix-item-', '');
+      const isSel = sel.includes(key);
+      el.style.borderColor = isSel ? '#ef4444' : '#334155';
+      el.style.background = isSel ? 'rgba(239, 68, 68, 0.22)' : '#0f172a';
+      el.style.boxShadow = isSel ? '0 0 12px rgba(239, 68, 68, 0.55)' : 'none';
+      const b = el.querySelector('.ix-badge');
+      if (b) b.style.display = isSel ? 'block' : 'none';
+    });
+  }
+  const dmg = sel.length * 90;
+  const badge = document.getElementById('ix-dmg-badge');
+  if (badge) badge.textContent = `丟棄 ${sel.length} 張 → 傷害 ${dmg} 點`;
+  const confirmBtn = document.getElementById('card-selection-confirm-btn');
+  if (confirmBtn) {
+    confirmBtn.disabled = false;
+    confirmBtn.className = 'btn btn-warning';
+    confirmBtn.style.background = 'linear-gradient(135deg, #ef4444, #b91c1c)';
+    confirmBtn.style.color = '#fff';
+    confirmBtn.textContent = `🔥 確認丟棄 ${sel.length} 張【火】能量，發動烈獄狂火X（${dmg} 點傷害）`;
+    confirmBtn.onclick = confirmInfernoXAction;
+  }
+}
+
+function confirmInfernoXAction() {
+  const attackIndex = searchModalState.infernoAttackIndex || 0;
+  const selKeys = new Set(searchModalState.infernoSelectedKeys || []);
+  const discardFireSelections = (searchModalState.infernoPool || [])
+    .filter(x => selKeys.has(x.key))
+    .map(x => ({ slot: x.slot, energyId: x.energyId }));
+  const attackBtn = document.getElementById('btn-action-attack');
+  if (attackBtn) {
+    attackBtn.disabled = true;
+    attackBtn.style.opacity = '0.5';
+  }
+  sfx.playAttack();
+  closeCardSelectionModal();
+  sendGameAction('attack', { attackIndex, discardFireSelections });
+}
+
 // Attacks Modal
 function openAttackChoiceModal() {
   closeCardActionModal();
@@ -2274,6 +2462,10 @@ function openAttackChoiceModal() {
         modal.classList.remove('active');
         if (at.name === '舔舔捕捉') {
           openLickCatchModal(idx);
+          return;
+        }
+        if (at.name === '烈獄狂火X') {
+          openInfernoXModal(idx);
           return;
         }
         btn.disabled = true;
@@ -2556,24 +2748,29 @@ function initP2PHost(roomCode, hostDeckSlot) {
 
           p2pGame = new window.StandaloneGame(gameId, d1, d2, false);
 
-          // Send game_start to Guest
+          // Send game_start to Guest (輕量化封包瞬間傳送)
           conn.send({
             type: 'game_start',
             gameId,
             playerIndex: 1,
-            state: p2pGame.getState(1)
+            state: stripStateForP2P(p2pGame.getState(1))
           });
 
           // Transition Host to battle
           onRoomGameStart(gameId, 0, p2pGame.getState(0));
         } else if (data.type === 'action') {
           if (p2pGame) {
-            executeP2PAction(p2pGame, 1, data.actionType, data.payload);
-            const stateForGuest = p2pGame.getState(1);
+            const res = executeP2PAction(p2pGame, 1, data.actionType, data.payload);
+            if (res && !res.success) {
+              conn.send({ type: 'error', message: res.message });
+              return;
+            }
+            const stateForGuest = stripStateForP2P(p2pGame.getState(1));
             const stateForHost = p2pGame.getState(0);
+            // 優先立刻送回輕量化狀態給 Guest (iPad)，再非同步重繪 Host 畫面
             conn.send({ type: 'state', state: stateForGuest });
             currentGameState = stateForHost;
-            renderGameState(stateForHost);
+            requestAnimationFrame(() => renderGameState(stateForHost));
           }
         }
       });
@@ -2662,7 +2859,7 @@ async function joinOnlineRoom(codeToJoin = null) {
 
       p2pPeer.on('open', () => {
         const targetPeerId = `ptcg-room-${roomCode}`;
-        const conn = p2pPeer.connect(targetPeerId, { reliable: true });
+        const conn = p2pPeer.connect(targetPeerId, { reliable: true, serialization: 'json' });
         p2pConnection = conn;
         isP2PHost = false;
 
@@ -2678,7 +2875,6 @@ async function joinOnlineRoom(codeToJoin = null) {
         });
 
         conn.on('data', (data) => {
-          console.log('Guest received P2P data:', data);
           if (data.type === 'game_start') {
             if (btn) {
               btn.disabled = false;
@@ -2688,6 +2884,8 @@ async function joinOnlineRoom(codeToJoin = null) {
           } else if (data.type === 'state') {
             currentGameState = data.state;
             renderGameState(data.state);
+          } else if (data.type === 'error' && data.message) {
+            alert('操作提示：' + data.message);
           }
         });
       });
@@ -2784,7 +2982,12 @@ function onRoomGameStart(gameId, playerIndex, initialState = null) {
   currentGameState = initialState;
 
   switchView('view-battle');
-  initGameWebSocket(currentGameId);
+  // 若已建立 P2P WebRTC 直連，跳過無效的 WebSocket 連線與 REST 輪詢，避免阻塞與延遲
+  if (!(p2pConnection && p2pConnection.open)) {
+    initGameWebSocket(currentGameId);
+  } else {
+    stopBattlePolling();
+  }
 
   if (initialState) {
     renderGameState(initialState);

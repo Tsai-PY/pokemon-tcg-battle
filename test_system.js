@@ -740,6 +740,49 @@ assert(abRetreat1.success, '胖嘟嘟ex 貼氣球後撤退只需 1 能量，應�
 assert.strictEqual(abP0.bench[0].attachedEnergy.length, 0, '胖嘟嘟ex 應僅棄掉 1 個撤退能量');
 console.log('✓ 「氣球」撤退能量 -2、0 能量免費撤退與 3→1 撤退驗證全數通過！');
 
+console.log('\n[Test 20] 測試超級噴火龍Xex 招式【烈獄狂火X】（丟棄場上任意數量火能量，每張造成 90 點傷害）...');
+const ixGame = new PTCGGame(
+  'ix_test',
+  { name: '玩家A', deck: { cardEntries: [] } },
+  { name: '玩家B', deck: { cardEntries: [] } }
+);
+const ixP0 = ixGame.players[0];
+const ixP1 = ixGame.players[1];
+ixGame.turnNumber = 2;
+ixGame.activePlayerIndex = 0;
+ixP0.active = {
+  instanceId: 'ix_char', id: 'mega_charizard_x_ex', name: '超級噴火龍Xex',
+  supertype: 'pokemon', subtypes: ['Stage 2', 'ex'], types: ['Fire'], hp: 360, isEx: true,
+  attachedEnergy: [
+    { instanceId: 'ix_f1', name: '基本火能量', supertype: 'energy', energyType: 'Fire' },
+    { instanceId: 'ix_f2', name: '基本火能量', supertype: 'energy', energyType: 'Fire' }
+  ],
+  attacks: [{ name: '烈獄狂火X', cost: ['Fire', 'Fire'], damage: 90 }]
+};
+ixP0.bench = [
+  {
+    instanceId: 'ix_b0', name: '花舞鳥ex', supertype: 'pokemon', types: ['Fire'], hp: 190,
+    attachedEnergy: [{ instanceId: 'ix_f3', name: '基本火能量', supertype: 'energy', energyType: 'Fire' }]
+  }
+];
+ixP1.active = { instanceId: 'ix_opp', name: '超級快龍ex', supertype: 'pokemon', hp: 370, damage: 0 };
+ixP1.deck = [{ instanceId: 'ix_d1', name: '基本水能量', supertype: 'energy' }];
+
+// 丟棄戰鬥場 2 張 + 備戰區 1 張 = 3 張火能量 -> 應造成 3 × 90 = 270 點傷害
+const ixRes = ixGame.attack(0, 0, {
+  discardFireSelections: [
+    { slot: 'active', energyId: 'ix_f1' },
+    { slot: 'active', energyId: 'ix_f2' },
+    { slot: 0, energyId: 'ix_f3' }
+  ]
+});
+assert(ixRes.success, '超級噴火龍Xex 使出烈獄狂火X應成功');
+assert.strictEqual(ixP1.active.damage, 270, '丟棄 3 張火能量應造成 270 點傷害');
+assert.strictEqual(ixP0.active.attachedEnergy.length, 0, '戰鬥場丟棄的 2 張火能量應已移除');
+assert.strictEqual(ixP0.bench[0].attachedEnergy.length, 0, '備戰區丟棄的 1 張火能量應已移除');
+assert.strictEqual(ixP0.discard.length, 3, '棄牌區應收到 3 張被丟棄的火能量');
+console.log('✓ 超級噴火龍Xex【烈獄狂火X】丟棄場上 3 張火能量打出 270 點爆發傷害驗證全數通過！');
+
 console.log('\n=================================================');
 console.log('🎉 所有單元測試與 PTCG 遊戲規則規範皆 100% 通過！');
 console.log('=================================================');

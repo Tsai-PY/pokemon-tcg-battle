@@ -3668,6 +3668,38 @@ function findCardByName(rawName) {
         p.active.damage = (p.active.damage || 0) + 200;
         this.log(`💥「狂暴粉碎」：自身承受 200 點反作用力傷害！`);
       }
+      if (at.name === '烈獄狂火X') {
+        const isFireEnergy = (e) => getEnergyType(e) === 'Fire';
+        let discardedCount = 0;
+        if (params && Array.isArray(params.discardFireSelections)) {
+          for (const sel of params.discardFireSelections) {
+            const mon = sel.slot === 'active' ? p.active : p.bench[sel.slot];
+            if (!mon || !Array.isArray(mon.attachedEnergy)) continue;
+            const eIdx = mon.attachedEnergy.findIndex(e => e.instanceId === sel.energyId && isFireEnergy(e));
+            if (eIdx !== -1) {
+              const disc = mon.attachedEnergy.splice(eIdx, 1)[0];
+              p.discard.push(disc);
+              discardedCount++;
+            }
+          }
+        } else {
+          const oppRemain = opp.active ? Math.max(0, (opp.active.hp + (opp.active.maxHpBonus || 0)) - (opp.active.damage || 0)) : 360;
+          const needCount = Math.max(1, Math.ceil(oppRemain / 90));
+          const fieldMons = [p.active, ...(p.bench || [])].filter(Boolean);
+          for (const mon of fieldMons) {
+            if (!Array.isArray(mon.attachedEnergy)) continue;
+            for (let i = mon.attachedEnergy.length - 1; i >= 0 && discardedCount < needCount; i--) {
+              if (isFireEnergy(mon.attachedEnergy[i])) {
+                const disc = mon.attachedEnergy.splice(i, 1)[0];
+                p.discard.push(disc);
+                discardedCount++;
+              }
+            }
+          }
+        }
+        dmg = discardedCount * 90;
+        this.log(`🔥「烈獄狂火X」：${p.name} 丟棄了場上共 ${discardedCount} 張【火】能量卡，打出 ${dmg} 點爆發傷害（${discardedCount} × 90）！`);
+      }
       if (at.name === '暴雪迴旋曲') {
         const totalBench = p.bench.length + opp.bench.length;
         dmg = 20 + totalBench * 20;
