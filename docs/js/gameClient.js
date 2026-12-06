@@ -246,16 +246,16 @@ function attemptP2PReconnect() {
       try {
         clearTimeout(guardTimer);
         if (!p2pPeer || p2pPeer.destroyed) { p2pReconnecting = false; return; }
-        const conn = p2pPeer.connect(targetPeerId, { reliable: true, serialization: 'json' });
+        // 使用 PeerJS 預設 binary 序列化（支援自動分片），避免 iPad Safari 超過 16KB 卡死
+        const conn = p2pPeer.connect(targetPeerId, { reliable: true });
         attachGuestP2PConnHandlers(conn, true);
       } catch (e) {
         p2pReconnecting = false;
       }
     };
 
-    // 若舊 Peer 已斷線或損毀，直接重建乾淨 Peer 並等 open 事件後才 connect
-    if (!p2pPeer || p2pPeer.destroyed || p2pPeer.disconnected) {
-      if (p2pPeer) { try { p2pPeer.destroy(); } catch (e) {} }
+    // 僅在 Peer 不存在或已銷毀時才重建，避免在 iPad Safari 頻繁 destroy 導致卡死
+    if (!p2pPeer || p2pPeer.destroyed) {
       p2pPeer = new Peer();
       p2pPeer.on('open', openConn);
       p2pPeer.on('error', () => {
@@ -263,6 +263,9 @@ function attemptP2PReconnect() {
         p2pReconnecting = false;
         updateP2PStatusUI('🟡 連線中斷，請稍候再點「同步盤面」', '#fbbf24');
       });
+    } else if (p2pPeer.disconnected) {
+      p2pPeer.once('open', openConn);
+      p2pPeer.reconnect();
     } else {
       openConn();
     }
@@ -286,10 +289,13 @@ function attachGuestP2PConnHandlers(conn, isRejoin, rCode, dSlot, joinBtn) {
         conn.send({ type: 'rejoin', gameId: currentGameId });
       } else {
         const myUser = JSON.parse(localStorage.getItem('ptcg_user') || '{}');
+        const localDecks = window.getLocalDecks ? window.getLocalDecks() : [];
+        const chosenDeck = localDecks.find(d => d.slot === dSlot) || null;
         conn.send({
           type: 'guest_join',
           roomCode: rCode,
           deckSlot: dSlot,
+          deckData: chosenDeck ? { id: chosenDeck.id, slot: chosenDeck.slot, name: chosenDeck.name, cardEntries: chosenDeck.cardEntries } : null,
           guestName: myUser.name || '挑戰者'
         });
       }
@@ -386,15 +392,14 @@ function requestP2PManualSync() {
       }
     } else {
       if (p2pConnection && p2pConnection.open) {
-        updateP2PStatusUI('🟡 正在拉取最新盤面...', '#fbbf24');
+        updateP2PStatusUI('🟡 正在向房主請求同步...', '#fbbf24');
         p2pConnection.send({ type: 'sync_request', gameId: currentGameId });
-        // 若 2 秒內未收到房主回應，代表底層為假連線，改由乾淨重建重連
+        // 溫和逾時提示，不強制 destroy 活著的 Peer（避免 iPad Safari 當機）
         if (p2pManualSyncTimer) clearTimeout(p2pManualSyncTimer);
         p2pManualSyncTimer = setTimeout(() => {
           p2pManualSyncTimer = null;
-          p2pReconnecting = false;
-          attemptP2PReconnect();
-        }, 2000);
+          updateP2PStatusUI('🟡 等待房主回應（可於電腦端按「同步盤面」）', '#fbbf24');
+        }, 3000);
       } else {
         p2pReconnecting = false;
         attemptP2PReconnect();
@@ -3430,7 +3435,10 @@ function initP2PHost(roomCode, hostDeckSlot) {
             const guestDeckSlot = data.deckSlot || 2;
             const decks = window.getLocalDecks ? window.getLocalDecks() : [];
             const d1 = decks.find(d => d.slot === hostDeckSlot) || decks[0];
-            const d2 = decks.find(d => d.slot === guestDeckSlot) || decks[1];
+            // 優先採用 iPad 端傳來的實際選擇牌組，確保兩邊牌組資料 100% 一致
+            const d2 = (data.deckData && Array.isArray(data.deckData.cardEntries) && data.deckData.cardEntries.length > 0)
+              ? data.deckData
+              : (decks.find(d => d.slot === guestDeckSlot) || decks[1]);
             const gameId = `p2p_room_${roomCode}_${Date.now()}`;
 
             p2pGame = new window.StandaloneGame(gameId, d1, d2, false);
@@ -3563,12 +3571,12 @@ async function joinOnlineRoom(codeToJoin = null) {
       p2pRoomCode = roomCode;
       p2pPeer.on('open', () => {
         const targetPeerId = `ptcg-room-${roomCode}`;
-        const conn = p2pPeer.connect(targetPeerId, { reliable: true, serialization: 'json' });
+        const conn = p2pPeer.connect(targetPeerId, { reliable: true });
         attachGuestP2PConnHandlers(conn, false, roomCode, deckSlot, btn);
       });
       p2pPeer.on('disconnected', () => {
         if (currentGameId && currentGameId.startsWith('p2p_room_')) {
-          attemptP2PReconnect();
+          updateP2PStatusUI('🟡 信令暫斷，等待恢復...', '#fbbf24');
         }
       });
     } catch (e) {
@@ -3576,27 +3584,30 @@ async function joinOnlineRoom(codeToJoin = null) {
     }
   }
 
-  // 2. Local Backend Server Fallback
-  try {
-    const res = await fetch('/api/rooms/join', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${token}`
-      },
-      body: JSON.stringify({ roomCode, deckSlot })
-    });
-    const data = await res.json();
+  // 2. Local Backend Server Fallback（僅限本機非靜態站點，避免在 GitHub Pages 上以假遊戲覆蓋真正的 P2P 對戰！）
+  const isStaticHost = window.location.hostname.includes('github.io') || window.location.hostname.includes('netlify.app') || window.location.protocol === 'file:';
+  if (!isStaticHost) {
+    try {
+      const res = await fetch('/api/rooms/join', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        },
+        body: JSON.stringify({ roomCode, deckSlot })
+      });
+      const data = await res.json();
 
-    if (data.success) {
-      if (btn) {
-        btn.disabled = false;
-        btn.textContent = '🚪 輸入代碼加入對戰';
+      if (data.success && !(currentGameId && currentGameId.startsWith('p2p_room_'))) {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = '🚪 輸入代碼加入對戰';
+        }
+        onRoomGameStart(data.gameId, 1, data.state);
+        return;
       }
-      onRoomGameStart(data.gameId, 1, data.state);
-      return;
-    }
-  } catch (err) {}
+    } catch (err) {}
+  }
 
   setTimeout(() => {
     if (btn && btn.disabled) {
