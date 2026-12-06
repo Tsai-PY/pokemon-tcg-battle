@@ -180,9 +180,28 @@ let p2pJoinRetryTimer = null;
 const p2pChunkBuffers = new Map();
 let p2pChunkSeq = 0;
 
-// 純字串 6KB 分片傳輸：完全繞過 PeerJS BinaryPack 在 iPad Safari 超過 16KB 卡死的相容性 Bug
+// 純字串 6KB 分片傳輸：使用 PeerJS 'raw' 序列化繞過 BinaryPack 在 iPad Safari 超過 16KB 卡死的 Bug
 function p2pSendSafe(conn, obj) {
-  if (!conn || !conn.open) return false;
+  if (!conn) return false;
+  if (!conn.open) {
+    // 若剛建立尚未觸發 open，排隊等 open 後立刻補送，避免丟失開局封包
+    if (!conn._p2pClosed) {
+      if (!conn._p2pPendingQueue) conn._p2pPendingQueue = [];
+      if (conn._p2pPendingQueue.length < 20) {
+        conn._p2pPendingQueue.push(obj);
+        if (!conn._p2pQueueBound) {
+          conn._p2pQueueBound = true;
+          conn.once('open', () => {
+            const q = conn._p2pPendingQueue || [];
+            conn._p2pPendingQueue = [];
+            q.forEach(item => p2pSendSafe(conn, item));
+          });
+        }
+        return true;
+      }
+    }
+    return false;
+  }
   try {
     const str = JSON.stringify(obj);
     const MAX_CHUNK = 6000;
@@ -311,8 +330,8 @@ function attemptP2PReconnect() {
       try {
         clearTimeout(guardTimer);
         if (!p2pPeer || p2pPeer.destroyed) { p2pReconnecting = false; return; }
-        // 使用 serialization: 'none' 搭配自訂 6KB 純字串分片，徹底消除 iPad Safari BinaryPack 卡死
-        const conn = p2pPeer.connect(targetPeerId, { reliable: true, serialization: 'none' });
+        // 使用 PeerJS 1.5.4 合法的 serialization: 'raw' 搭配自訂 6KB 純字串分片，徹底消除 iPad Safari BinaryPack 卡死
+        const conn = p2pPeer.connect(targetPeerId, { reliable: true, serialization: 'raw' });
         attachGuestP2PConnHandlers(conn, true);
       } catch (e) {
         p2pReconnecting = false;
@@ -353,6 +372,7 @@ function attachGuestP2PConnHandlers(conn, isRejoin, rCode, dSlot, joinBtn) {
       if (isRejoin) {
         p2pSendSafe(conn, { type: 'rejoin', gameId: currentGameId });
       } else {
+        if (joinBtn) joinBtn.textContent = '已連上房主，載入盤面...';
         const myUser = JSON.parse(localStorage.getItem('ptcg_user') || '{}');
         const localDecks = window.getLocalDecks ? window.getLocalDecks() : [];
         const chosenDeck = localDecks.find(d => d.slot === dSlot) || null;
@@ -381,6 +401,7 @@ function attachGuestP2PConnHandlers(conn, isRejoin, rCode, dSlot, joinBtn) {
   });
 
   conn.on('close', () => {
+    conn._p2pClosed = true;
     if (p2pConnection !== conn) return;
     p2pConnection = null;
     p2pReconnecting = false;
@@ -3472,6 +3493,7 @@ function initP2PHost(roomCode, hostDeckSlot) {
       startP2PHeartbeat();
 
       conn.on('close', () => {
+        conn._p2pClosed = true;
         if (p2pConnection !== conn) return;
         updateP2PStatusUI('🟡 對手連線中斷，等待重連...', '#fbbf24');
       });
@@ -3636,7 +3658,7 @@ async function joinOnlineRoom(codeToJoin = null) {
 
   if (btn) {
     btn.disabled = true;
-    btn.textContent = '連線加入中...';
+    btn.textContent = '連線信令中...';
   }
 
   // 1. Try P2P WebRTC Connection via PeerJS
@@ -3657,9 +3679,20 @@ async function joinOnlineRoom(codeToJoin = null) {
 
       p2pRoomCode = roomCode;
       p2pPeer.on('open', () => {
+        if (btn) btn.textContent = '正在連向房主...';
         const targetPeerId = `ptcg-room-${roomCode}`;
-        const conn = p2pPeer.connect(targetPeerId, { reliable: true, serialization: 'none' });
+        const conn = p2pPeer.connect(targetPeerId, { reliable: true, serialization: 'raw' });
         attachGuestP2PConnHandlers(conn, false, roomCode, deckSlot, btn);
+      });
+      p2pPeer.on('error', (err) => {
+        console.warn('Guest PeerJS error event:', err);
+        if (btn && !(currentGameId && currentGameId.startsWith('p2p_room_'))) {
+          btn.disabled = false;
+          btn.textContent = '🚪 輸入代碼加入對戰';
+          if (err && err.type === 'peer-unavailable') {
+            alert(`找不到房間 #${roomCode}，請確認房主已建立房間且代碼正確！`);
+          }
+        }
       });
       p2pPeer.on('disconnected', () => {
         if (currentGameId && currentGameId.startsWith('p2p_room_')) {
@@ -3701,7 +3734,7 @@ async function joinOnlineRoom(codeToJoin = null) {
       btn.disabled = false;
       btn.textContent = '🚪 輸入代碼加入對戰';
     }
-  }, 4000);
+  }, 10000);
 }
 
 async function loadOpenRoomsList() {
