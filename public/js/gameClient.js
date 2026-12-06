@@ -176,11 +176,76 @@ let lastReceivedStateSeq = 0;
 let lastReconnectAt = 0;
 let lastManualSyncAt = 0;
 let p2pManualSyncTimer = null;
+let p2pJoinRetryTimer = null;
+const p2pChunkBuffers = new Map();
+let p2pChunkSeq = 0;
+
+// 純字串 6KB 分片傳輸：完全繞過 PeerJS BinaryPack 在 iPad Safari 超過 16KB 卡死的相容性 Bug
+function p2pSendSafe(conn, obj) {
+  if (!conn || !conn.open) return false;
+  try {
+    const str = JSON.stringify(obj);
+    const MAX_CHUNK = 6000;
+    if (str.length <= MAX_CHUNK) {
+      conn.send('J:' + str);
+      return true;
+    }
+    const cid = `${Date.now()}_${++p2pChunkSeq}`;
+    const total = Math.ceil(str.length / MAX_CHUNK);
+    for (let i = 0; i < total; i++) {
+      const part = str.slice(i * MAX_CHUNK, (i + 1) * MAX_CHUNK);
+      conn.send(`C:${cid}:${i}:${total}:${part}`);
+    }
+    return true;
+  } catch (e) {
+    console.error('p2pSendSafe error:', e);
+    return false;
+  }
+}
+
+function p2pDecodeIncoming(raw) {
+  try {
+    if (typeof raw === 'string') {
+      if (raw.startsWith('J:')) return JSON.parse(raw.slice(2));
+      if (raw.startsWith('C:')) {
+        const p1 = raw.indexOf(':', 2);
+        const p2 = raw.indexOf(':', p1 + 1);
+        const p3 = raw.indexOf(':', p2 + 1);
+        if (p1 === -1 || p2 === -1 || p3 === -1) return null;
+        const cid = raw.slice(2, p1);
+        const idx = parseInt(raw.slice(p1 + 1, p2), 10);
+        const total = parseInt(raw.slice(p2 + 1, p3), 10);
+        const part = raw.slice(p3 + 1);
+        let entry = p2pChunkBuffers.get(cid);
+        if (!entry) {
+          entry = { parts: new Array(total), received: 0, ts: Date.now() };
+          p2pChunkBuffers.set(cid, entry);
+        }
+        if (entry.parts[idx] === undefined) {
+          entry.parts[idx] = part;
+          entry.received++;
+        }
+        if (entry.received >= total) {
+          p2pChunkBuffers.delete(cid);
+          return JSON.parse(entry.parts.join(''));
+        }
+        return null;
+      }
+      return JSON.parse(raw);
+    }
+    return raw;
+  } catch (e) {
+    console.error('p2pDecodeIncoming error:', e);
+    return null;
+  }
+}
 
 function resetP2PSession() {
   if (p2pHeartbeatTimer) { clearInterval(p2pHeartbeatTimer); p2pHeartbeatTimer = null; }
   if (p2pActionRetryTimer) { clearTimeout(p2pActionRetryTimer); p2pActionRetryTimer = null; }
   if (p2pManualSyncTimer) { clearTimeout(p2pManualSyncTimer); p2pManualSyncTimer = null; }
+  if (p2pJoinRetryTimer) { clearInterval(p2pJoinRetryTimer); p2pJoinRetryTimer = null; }
+  p2pChunkBuffers.clear();
   if (p2pConnection) { try { p2pConnection.close(); } catch (e) {} p2pConnection = null; }
   if (p2pPeer) { try { p2pPeer.destroy(); } catch (e) {} p2pPeer = null; }
   isP2PHost = false;
@@ -213,7 +278,7 @@ function startP2PHeartbeat() {
       return;
     }
     if (p2pConnection && p2pConnection.open) {
-      try { p2pConnection.send({ type: 'ping', ts: Date.now() }); } catch (e) {}
+      p2pSendSafe(p2pConnection, { type: 'ping', ts: Date.now() });
     } else if (!isP2PHost && p2pRoomCode && !p2pReconnecting) {
       attemptP2PReconnect();
     }
@@ -246,8 +311,8 @@ function attemptP2PReconnect() {
       try {
         clearTimeout(guardTimer);
         if (!p2pPeer || p2pPeer.destroyed) { p2pReconnecting = false; return; }
-        // 使用 PeerJS 預設 binary 序列化（支援自動分片），避免 iPad Safari 超過 16KB 卡死
-        const conn = p2pPeer.connect(targetPeerId, { reliable: true });
+        // 使用 serialization: 'none' 搭配自訂 6KB 純字串分片，徹底消除 iPad Safari BinaryPack 卡死
+        const conn = p2pPeer.connect(targetPeerId, { reliable: true, serialization: 'none' });
         attachGuestP2PConnHandlers(conn, true);
       } catch (e) {
         p2pReconnecting = false;
@@ -286,18 +351,31 @@ function attachGuestP2PConnHandlers(conn, isRejoin, rCode, dSlot, joinBtn) {
     startP2PHeartbeat();
     try {
       if (isRejoin) {
-        conn.send({ type: 'rejoin', gameId: currentGameId });
+        p2pSendSafe(conn, { type: 'rejoin', gameId: currentGameId });
       } else {
         const myUser = JSON.parse(localStorage.getItem('ptcg_user') || '{}');
         const localDecks = window.getLocalDecks ? window.getLocalDecks() : [];
         const chosenDeck = localDecks.find(d => d.slot === dSlot) || null;
-        conn.send({
+        const joinPayload = {
           type: 'guest_join',
           roomCode: rCode,
           deckSlot: dSlot,
           deckData: chosenDeck ? { id: chosenDeck.id, slot: chosenDeck.slot, name: chosenDeck.name, cardEntries: chosenDeck.cardEntries } : null,
           guestName: myUser.name || '挑戰者'
-        });
+        };
+        p2pSendSafe(conn, joinPayload);
+        // 若 2 秒內未收到房主回傳 game_start，自動補送最多 3 次確保必進戰鬥畫面
+        if (p2pJoinRetryTimer) clearInterval(p2pJoinRetryTimer);
+        let retries = 0;
+        p2pJoinRetryTimer = setInterval(() => {
+          retries++;
+          if (retries > 3 || !conn.open || (currentGameId && currentGameId.startsWith('p2p_room_'))) {
+            clearInterval(p2pJoinRetryTimer);
+            p2pJoinRetryTimer = null;
+            return;
+          }
+          p2pSendSafe(conn, joinPayload);
+        }, 2000);
       }
     } catch (e) {}
   });
@@ -319,11 +397,12 @@ function attachGuestP2PConnHandlers(conn, isRejoin, rCode, dSlot, joinBtn) {
     }
   });
 
-  conn.on('data', (data) => {
+  conn.on('data', (raw) => {
     try {
+      const data = p2pDecodeIncoming(raw);
       if (!data || typeof data !== 'object') return;
       if (data.type === 'ping') {
-        try { conn.send({ type: 'pong', ts: data.ts }); } catch (e) {}
+        p2pSendSafe(conn, { type: 'pong', ts: data.ts });
         return;
       }
       if (data.type === 'pong') {
@@ -333,6 +412,7 @@ function attachGuestP2PConnHandlers(conn, isRejoin, rCode, dSlot, joinBtn) {
       if (p2pActionRetryTimer) { clearTimeout(p2pActionRetryTimer); p2pActionRetryTimer = null; }
       if (p2pManualSyncTimer) { clearTimeout(p2pManualSyncTimer); p2pManualSyncTimer = null; }
       if (data.type === 'game_start') {
+        if (p2pJoinRetryTimer) { clearInterval(p2pJoinRetryTimer); p2pJoinRetryTimer = null; }
         if (joinBtn) {
           joinBtn.disabled = false;
           joinBtn.textContent = '🚪 輸入代碼加入對戰';
@@ -379,7 +459,7 @@ function requestP2PManualSync() {
       currentGameState = hostState;
       renderGameState(hostState);
       if (p2pConnection && p2pConnection.open) {
-        p2pConnection.send({
+        p2pSendSafe(p2pConnection, {
           type: 'state',
           gameId: p2pGame.id,
           forPlayerIndex: 1,
@@ -393,7 +473,7 @@ function requestP2PManualSync() {
     } else {
       if (p2pConnection && p2pConnection.open) {
         updateP2PStatusUI('🟡 正在向房主請求同步...', '#fbbf24');
-        p2pConnection.send({ type: 'sync_request', gameId: currentGameId });
+        p2pSendSafe(p2pConnection, { type: 'sync_request', gameId: currentGameId });
         // 溫和逾時提示，不強制 destroy 活著的 Peer（避免 iPad Safari 當機）
         if (p2pManualSyncTimer) clearTimeout(p2pManualSyncTimer);
         p2pManualSyncTimer = setTimeout(() => {
@@ -520,7 +600,7 @@ async function sendGameAction(actionType, payload = {}) {
         const hostState = p2pGame.getState(0);
         if (p2pConnection && p2pConnection.open) {
           const guestState = stripStateForP2P(p2pGame.getState(1));
-          p2pConnection.send({
+          p2pSendSafe(p2pConnection, {
             type: 'state',
             gameId: p2pGame.id,
             forPlayerIndex: 1,
@@ -532,7 +612,7 @@ async function sendGameAction(actionType, payload = {}) {
         requestAnimationFrame(() => renderGameState(hostState));
       } else {
         if (p2pConnection && p2pConnection.open) {
-          p2pConnection.send({
+          p2pSendSafe(p2pConnection, {
             type: 'action',
             actionType,
             payload
@@ -541,7 +621,7 @@ async function sendGameAction(actionType, payload = {}) {
           if (p2pActionRetryTimer) clearTimeout(p2pActionRetryTimer);
           p2pActionRetryTimer = setTimeout(() => {
             if (p2pConnection && p2pConnection.open) {
-              p2pConnection.send({ type: 'sync_request' });
+              p2pSendSafe(p2pConnection, { type: 'sync_request', gameId: currentGameId });
             } else {
               attemptP2PReconnect();
             }
@@ -3396,11 +3476,12 @@ function initP2PHost(roomCode, hostDeckSlot) {
         updateP2PStatusUI('🟡 對手連線中斷，等待重連...', '#fbbf24');
       });
 
-      conn.on('data', (data) => {
+      conn.on('data', (raw) => {
         try {
+          const data = p2pDecodeIncoming(raw);
           if (!data || typeof data !== 'object') return;
           if (data.type === 'ping') {
-            conn.send({ type: 'pong', ts: data.ts });
+            p2pSendSafe(conn, { type: 'pong', ts: data.ts });
             return;
           }
           if (data.type === 'pong') {
@@ -3409,7 +3490,7 @@ function initP2PHost(roomCode, hostDeckSlot) {
           }
           if (data.type === 'rejoin' || data.type === 'sync_request') {
             if (p2pGame && p2pGame.id === currentGameId) {
-              conn.send({
+              p2pSendSafe(conn, {
                 type: 'state',
                 gameId: p2pGame.id,
                 forPlayerIndex: 1,
@@ -3423,7 +3504,7 @@ function initP2PHost(roomCode, hostDeckSlot) {
           if (data.type === 'guest_join') {
             // 僅當同一房間代碼的對戰已在進行中才視為斷線重連
             if (p2pGame && currentGameId && currentGameId.startsWith(`p2p_room_${roomCode}_`)) {
-              conn.send({
+              p2pSendSafe(conn, {
                 type: 'game_start',
                 gameId: currentGameId,
                 playerIndex: 1,
@@ -3444,8 +3525,8 @@ function initP2PHost(roomCode, hostDeckSlot) {
             p2pGame = new window.StandaloneGame(gameId, d1, d2, false);
             p2pStateSeq = 1;
 
-            // Send game_start to Guest (輕量化封包瞬間傳送)
-            conn.send({
+            // Send game_start to Guest (6KB 純字串分片瞬間傳送)
+            p2pSendSafe(conn, {
               type: 'game_start',
               gameId,
               playerIndex: 1,
@@ -3459,14 +3540,14 @@ function initP2PHost(roomCode, hostDeckSlot) {
             if (p2pGame) {
               const res = executeP2PAction(p2pGame, 1, data.actionType, data.payload);
               if (res && !res.success) {
-                conn.send({ type: 'error', message: res.message });
+                p2pSendSafe(conn, { type: 'error', message: res.message });
                 return;
               }
               p2pStateSeq++;
               const stateForGuest = stripStateForP2P(p2pGame.getState(1));
               const stateForHost = p2pGame.getState(0);
               // 優先立刻送回輕量化狀態給 Guest (iPad)，再非同步重繪 Host 畫面
-              conn.send({
+              p2pSendSafe(conn, {
                 type: 'state',
                 gameId: p2pGame.id,
                 forPlayerIndex: 1,
@@ -3479,9 +3560,15 @@ function initP2PHost(roomCode, hostDeckSlot) {
           }
         } catch (err) {
           console.error('Host P2P data handler error:', err);
-          try { conn.send({ type: 'error', message: '處理動作時發生錯誤，已自動同步最新盤面' }); } catch (e) {}
+          p2pSendSafe(conn, { type: 'error', message: '處理動作時發生錯誤，已自動同步最新盤面' });
           if (p2pGame) {
-            try { conn.send({ type: 'state', state: stripStateForP2P(p2pGame.getState(1)) }); } catch (e) {}
+            p2pSendSafe(conn, {
+              type: 'state',
+              gameId: p2pGame.id,
+              forPlayerIndex: 1,
+              stateSeq: p2pStateSeq,
+              state: stripStateForP2P(p2pGame.getState(1))
+            });
           }
         }
       });
@@ -3571,7 +3658,7 @@ async function joinOnlineRoom(codeToJoin = null) {
       p2pRoomCode = roomCode;
       p2pPeer.on('open', () => {
         const targetPeerId = `ptcg-room-${roomCode}`;
-        const conn = p2pPeer.connect(targetPeerId, { reliable: true });
+        const conn = p2pPeer.connect(targetPeerId, { reliable: true, serialization: 'none' });
         attachGuestP2PConnHandlers(conn, false, roomCode, deckSlot, btn);
       });
       p2pPeer.on('disconnected', () => {
