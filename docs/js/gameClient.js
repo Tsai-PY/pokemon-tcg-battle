@@ -203,8 +203,14 @@ function p2pSendSafe(conn, obj) {
     return false;
   }
   try {
+    // 向下相容：若對方仍是舊版快取（未使用 'raw' 序列化），直接傳送精簡物件
+    if (conn.serialization && conn.serialization !== 'raw') {
+      conn.send(obj);
+      return true;
+    }
     const str = JSON.stringify(obj);
-    const MAX_CHUNK = 6000;
+    // 3000 字元即使全為中文 UTF-8（3 bytes/字）也僅 9KB，絕對低於 iPad Safari 16KB SCTP 上限
+    const MAX_CHUNK = 3000;
     if (str.length <= MAX_CHUNK) {
       conn.send('J:' + str);
       return true;
@@ -3440,8 +3446,8 @@ async function createOnlineRoom() {
     currentHostedRoomCode = roomCode;
     displayCode.textContent = roomCode;
 
-    // Direct Join Link (works on same wifi / internet)
-    const joinUrl = `${window.location.origin}${window.location.pathname}?room=${roomCode}`;
+    // Direct Join Link (works on same wifi / internet; 附帶版本號強制繞過 iPad Safari HTML 快取)
+    const joinUrl = `${window.location.origin}${window.location.pathname}?room=${roomCode}&v=20261206_08`;
     qrImg.src = `https://api.qrserver.com/v1/create-qr-code/?size=240x240&data=${encodeURIComponent(joinUrl)}`;
 
     infoBox.style.display = 'block';
