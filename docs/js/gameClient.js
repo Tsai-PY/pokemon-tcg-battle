@@ -167,6 +167,87 @@ let p2pPeer = null;
 let p2pConnection = null;
 let isP2PHost = false;
 let p2pGame = null;
+let p2pRoomCode = null;
+let p2pHeartbeatTimer = null;
+let p2pActionRetryTimer = null;
+let p2pReconnecting = false;
+
+function updateP2PStatusUI(text, color = '#34d399') {
+  const bar = document.getElementById('p2p-sync-bar');
+  const dot = document.getElementById('p2p-status-dot');
+  if (bar) bar.style.display = 'flex';
+  if (dot) {
+    dot.textContent = text;
+    dot.style.color = color;
+  }
+}
+
+function startP2PHeartbeat() {
+  if (p2pHeartbeatTimer) clearInterval(p2pHeartbeatTimer);
+  p2pHeartbeatTimer = setInterval(() => {
+    if (!currentGameId || !currentGameId.startsWith('p2p_room_') || (currentGameState && currentGameState.status === 'finished')) {
+      clearInterval(p2pHeartbeatTimer);
+      p2pHeartbeatTimer = null;
+      return;
+    }
+    if (p2pConnection && p2pConnection.open) {
+      try { p2pConnection.send({ type: 'ping', ts: Date.now() }); } catch (e) {}
+    } else if (!isP2PHost && p2pRoomCode) {
+      attemptP2PReconnect();
+    }
+  }, 4000);
+}
+
+function attemptP2PReconnect() {
+  if (isP2PHost || !p2pRoomCode || p2pReconnecting) return;
+  p2pReconnecting = true;
+  updateP2PStatusUI('🟡 連線中斷，自動重連中...', '#fbbf24');
+  try {
+    if (p2pPeer && p2pPeer.disconnected && !p2pPeer.destroyed) {
+      p2pPeer.reconnect();
+    }
+    const targetPeerId = `ptcg-room-${p2pRoomCode}`;
+    const reconnectWithPeer = () => {
+      try {
+        const conn = p2pPeer.connect(targetPeerId, { reliable: true, serialization: 'json' });
+        attachGuestP2PConnHandlers(conn, true);
+      } catch (e) {
+        p2pReconnecting = false;
+      }
+    };
+    if (!p2pPeer || p2pPeer.destroyed) {
+      p2pPeer = new Peer();
+      p2pPeer.on('open', reconnectWithPeer);
+      p2pPeer.on('error', () => { p2pReconnecting = false; });
+    } else {
+      reconnectWithPeer();
+    }
+  } catch (e) {
+    p2pReconnecting = false;
+  }
+}
+
+function requestP2PManualSync() {
+  if (isP2PHost && p2pGame) {
+    const hostState = p2pGame.getState(0);
+    currentGameState = hostState;
+    renderGameState(hostState);
+    if (p2pConnection && p2pConnection.open) {
+      p2pConnection.send({ type: 'state', state: stripStateForP2P(p2pGame.getState(1)) });
+      updateP2PStatusUI('🟢 已強制同步給對手', '#34d399');
+    } else {
+      updateP2PStatusUI('🟡 等待對手自動重連...', '#fbbf24');
+    }
+  } else {
+    if (p2pConnection && p2pConnection.open) {
+      p2pConnection.send({ type: 'sync_request' });
+      updateP2PStatusUI('🟡 正在拉取最新盤面...', '#fbbf24');
+    } else {
+      p2pReconnecting = false;
+      attemptP2PReconnect();
+    }
+  }
+}
 
 // 輕量化 P2P 同步狀態：移除冗長 Base64 圖片與無用欄位，將封包縮小 50~100 倍以達到 <50ms 瞬間反應
 function stripCardForP2P(c) {
@@ -260,25 +341,40 @@ async function sendGameAction(actionType, payload = {}) {
 
   try {
     // 1. P2P WebRTC Mode (Cross-Device Internet play)
-    if (p2pConnection && p2pConnection.open) {
+    if (currentGameId && currentGameId.startsWith('p2p_room_')) {
       if (isP2PHost && p2pGame) {
         const actionRes = executeP2PAction(p2pGame, 0, actionType, payload);
         if (actionRes && !actionRes.success) {
           alert('操作提示：' + actionRes.message);
           return;
         }
-        const guestState = stripStateForP2P(p2pGame.getState(1));
         const hostState = p2pGame.getState(0);
-        // 優先立即推送輕量化狀態給對手（iPad/另一端），再重繪本機畫面
-        p2pConnection.send({ type: 'state', state: guestState });
+        if (p2pConnection && p2pConnection.open) {
+          const guestState = stripStateForP2P(p2pGame.getState(1));
+          p2pConnection.send({ type: 'state', state: guestState });
+        }
         currentGameState = hostState;
         requestAnimationFrame(() => renderGameState(hostState));
       } else {
-        p2pConnection.send({
-          type: 'action',
-          actionType,
-          payload
-        });
+        if (p2pConnection && p2pConnection.open) {
+          p2pConnection.send({
+            type: 'action',
+            actionType,
+            payload
+          });
+          // 若 2.5 秒內未收到房主回傳最新盤面，自動補送 sync_request 防止卡在「思考中」
+          if (p2pActionRetryTimer) clearTimeout(p2pActionRetryTimer);
+          p2pActionRetryTimer = setTimeout(() => {
+            if (p2pConnection && p2pConnection.open) {
+              p2pConnection.send({ type: 'sync_request' });
+            } else {
+              attemptP2PReconnect();
+            }
+          }, 2500);
+        } else {
+          attemptP2PReconnect();
+          alert('連線正在自動重連中，請稍候 1 秒再操作或點擊「🔄 同步盤面」！');
+        }
       }
       return;
     }
@@ -678,6 +774,21 @@ function inspectCard(card, location, slotIndex = null) {
             actionsHtml += `<button class="btn btn-primary" onclick="doPlayMiraclePatch('${card.instanceId}', ${idx})" style="font-weight: 800; background: linear-gradient(135deg, #a855f7, #7e22ce); color: #fff;">🔮 從棄牌區附「基本超能量」至備戰區「${b.name}」</button>`;
           });
         }
+      } else if (card.id === 'buddy_buddy_poffin' || card.name.includes('好友寶芬') || card.name.includes('好朋友寶芬')) {
+        if (player.bench && player.bench.length >= 5) {
+          actionsHtml += `<button class="btn btn-secondary" disabled style="opacity: 0.6; cursor: not-allowed;">🍞 好友寶芬（備戰區已滿 5 隻）</button>`;
+        } else {
+          actionsHtml += `<button class="btn btn-primary" onclick="openPoffinModal('${card.instanceId}')" style="font-weight: 800; background: linear-gradient(135deg, #f59e0b, #ea580c); color: #fff;">🍞 使用好友寶芬（從牌庫選最多 2 張 HP≤70 基礎寶可夢放備戰區）</button>`;
+        }
+      } else if (card.id === 'night_stretcher' || card.name.includes('夜間擔架')) {
+        const hasRecoverable = (player.discard || []).some(c =>
+          c && (c.supertype === 'pokemon' || (c.supertype === 'energy' && !(c.subtypes && c.subtypes.includes('Special'))))
+        );
+        if (!hasRecoverable) {
+          actionsHtml += `<button class="btn btn-secondary" disabled style="opacity: 0.6; cursor: not-allowed;">🛏️ 夜間擔架（棄牌區沒有寶可夢或基本能量）</button>`;
+        } else {
+          actionsHtml += `<button class="btn btn-primary" onclick="openNightStretcherModal('${card.instanceId}')" style="font-weight: 800; background: linear-gradient(135deg, #06b6d4, #0284c7); color: #fff;">🛏️ 使用夜間擔架（從棄牌區選 1 張寶可夢或基本能量加入手牌）</button>`;
+        }
       } else {
         actionsHtml += `<button class="btn btn-primary" onclick="doPlayItem('${card.instanceId}')">🎒 使用此物品卡</button>`;
       }
@@ -890,6 +1001,14 @@ function doPlayItem(cardInstanceId) {
   }
   if (card && (card.id === 'rare_candy' || card.effect === 'rare_candy_evolve' || card.name.includes('神奇糖果'))) {
     openRareCandyModal(cardInstanceId);
+    return;
+  }
+  if (card && (card.id === 'buddy_buddy_poffin' || card.name.includes('好友寶芬') || card.name.includes('好朋友寶芬'))) {
+    openPoffinModal(cardInstanceId);
+    return;
+  }
+  if (card && (card.id === 'night_stretcher' || card.name.includes('夜間擔架'))) {
+    openNightStretcherModal(cardInstanceId);
     return;
   }
   sfx.playCard();
@@ -2166,6 +2285,217 @@ function doPlayMiraclePatch(cardInstanceId, benchIndex) {
   sendGameAction('play_item', { cardInstanceId, benchIndex });
 }
 
+// 好友寶芬 / 好朋友寶芬 Modal：從牌庫選擇最多 2 張 HP≤70 的基礎寶可夢放置於備戰區並重洗牌庫
+function openPoffinModal(cardInstanceId) {
+  closeCardActionModal();
+  if (!currentGameState) return;
+  const player = currentGameState.players[currentPlayerIndex];
+  if (!player) return;
+
+  const openSlots = Math.max(0, 5 - (player.bench || []).length);
+  if (openSlots === 0) {
+    alert('⚠️ 備戰區已滿（上限 5 隻），無法使用好友寶芬！');
+    return;
+  }
+  const maxPick = Math.min(2, openSlots);
+  const candidates = (player.deckCards || []).filter(c =>
+    c && c.supertype === 'pokemon' && Array.isArray(c.subtypes) && c.subtypes.includes('Basic') &&
+    (typeof c.hp === 'number' ? c.hp <= 70 : false)
+  );
+
+  searchModalState = {
+    mode: 'poffin',
+    cardInstanceId,
+    selectedDiscardIds: [],
+    selectedTargetId: null,
+    selectedTargetIds: [],
+    poffinMaxPick: maxPick
+  };
+
+  const modal = document.getElementById('card-selection-modal');
+  const title = document.getElementById('card-selection-modal-title');
+  const body = document.getElementById('card-selection-modal-body');
+  if (!modal || !title || !body) return;
+
+  title.innerHTML = `🍞 好友寶芬：從牌庫選擇最多 ${maxPick} 張 HP 70 以下基礎寶可夢`;
+
+  body.innerHTML = `
+    <div style="background: rgba(30, 41, 59, 0.7); border: 1px solid #475569; border-radius: 12px; padding: 14px;">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
+        <span style="font-weight: 800; font-size: 1rem; color: #fbbf24;">請選擇 HP ≤ 70 的【基礎】寶可夢（最多 ${maxPick} 張放置於備戰區）</span>
+        <span id="poffin-count-badge" style="background: #b45309; color: #fff; padding: 3px 10px; border-radius: 999px; font-size: 0.85rem; font-weight: bold;">
+          已選擇 0 / ${maxPick} 張（牌庫共 ${candidates.length} 張）
+        </span>
+      </div>
+      ${candidates.length === 0 ? `
+        <div style="padding: 16px; background: #1e293b; border-radius: 8px; color: #94a3b8; text-align: center;">
+          ⚠️ 牌庫中目前沒有 HP 70 以下的基礎寶可夢（確認後將直接重洗牌庫）
+        </div>
+      ` : `
+        <div id="poffin-deck-grid" style="display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: 10px; max-height: 280px; overflow-y: auto; padding: 4px;">
+          ${candidates.map(c => `
+            <div class="ub-card-choice poffin-item" id="poffin-item-${c.instanceId}" onclick="togglePoffinTarget('${c.instanceId}')" style="cursor: pointer; position: relative; border-radius: 8px; border: 2px solid #334155; background: #0f172a; padding: 6px; text-align: center;">
+              <div style="height: 95px; overflow: hidden; border-radius: 6px; margin-bottom: 6px; display: flex; align-items: center; justify-content: center; background: #1e293b;">
+                ${c.imageUrl ? `<img src="${c.imageUrl}" style="max-height: 100%; max-width: 100%; object-fit: contain;">` : `<span style="font-size: 2rem;">🐾</span>`}
+              </div>
+              <div style="font-size: 0.8rem; font-weight: bold; color: #f8fafc;">${c.name}</div>
+              <div style="font-size: 0.7rem; color: #fbbf24;">HP ${c.hp} 基礎</div>
+              <div class="poffin-badge" style="display: none; position: absolute; top: 4px; right: 4px; background: #f59e0b; color: #fff; font-size: 0.65rem; font-weight: bold; padding: 2px 6px; border-radius: 4px;">✓ 放備戰</div>
+            </div>
+          `).join('')}
+        </div>
+      `}
+    </div>
+  `;
+
+  updatePoffinUI();
+  modal.classList.add('active');
+}
+
+function togglePoffinTarget(cId) {
+  const arr = searchModalState.selectedTargetIds;
+  const maxPick = searchModalState.poffinMaxPick || 2;
+  const idx = arr.indexOf(cId);
+  if (idx !== -1) arr.splice(idx, 1);
+  else {
+    if (arr.length >= maxPick) arr.shift();
+    arr.push(cId);
+  }
+  updatePoffinUI();
+}
+
+function updatePoffinUI() {
+  const maxPick = searchModalState.poffinMaxPick || 2;
+  const grid = document.getElementById('poffin-deck-grid');
+  if (grid) {
+    grid.querySelectorAll('.poffin-item').forEach(el => {
+      const cId = el.id.replace('poffin-item-', '');
+      const isSel = searchModalState.selectedTargetIds.includes(cId);
+      el.style.borderColor = isSel ? '#f59e0b' : '#334155';
+      el.style.background = isSel ? 'rgba(245, 158, 11, 0.2)' : '#0f172a';
+      const b = el.querySelector('.poffin-badge');
+      if (b) b.style.display = isSel ? 'block' : 'none';
+    });
+  }
+  const badge = document.getElementById('poffin-count-badge');
+  if (badge) badge.textContent = `已選擇 ${searchModalState.selectedTargetIds.length} / ${maxPick} 張`;
+  const confirmBtn = document.getElementById('card-selection-confirm-btn');
+  if (confirmBtn) {
+    const cnt = searchModalState.selectedTargetIds.length;
+    confirmBtn.disabled = false;
+    confirmBtn.className = 'btn btn-warning';
+    confirmBtn.style.background = 'linear-gradient(135deg, #f59e0b, #ea580c)';
+    confirmBtn.style.color = '#fff';
+    confirmBtn.textContent = cnt > 0
+      ? `🍞 確認放置 ${cnt} 隻基礎寶可夢至備戰區並重洗牌庫`
+      : `🍞 確認不放置並重洗牌庫`;
+    confirmBtn.onclick = confirmPoffinAction;
+  }
+}
+
+function confirmPoffinAction() {
+  const payload = {
+    cardInstanceId: searchModalState.cardInstanceId,
+    targetCardIds: [...searchModalState.selectedTargetIds]
+  };
+  sfx.playCard();
+  closeCardSelectionModal();
+  sendGameAction('play_item', payload);
+}
+
+// 夜間擔架 Modal：從棄牌區選擇 1 張寶可夢卡或者基本能量卡，給對手看過後加入手牌
+function openNightStretcherModal(cardInstanceId) {
+  closeCardActionModal();
+  if (!currentGameState) return;
+  const player = currentGameState.players[currentPlayerIndex];
+  if (!player) return;
+
+  const candidates = (player.discard || []).filter(c =>
+    c && (c.supertype === 'pokemon' || (c.supertype === 'energy' && !(c.subtypes && c.subtypes.includes('Special'))))
+  );
+  if (candidates.length === 0) {
+    alert('⚠️ 棄牌區中沒有寶可夢卡或基本能量卡，無法使用夜間擔架！');
+    return;
+  }
+
+  searchModalState = {
+    mode: 'night_stretcher',
+    cardInstanceId,
+    selectedDiscardIds: [],
+    selectedTargetId: candidates.length === 1 ? candidates[0].instanceId : null,
+    selectedTargetIds: []
+  };
+
+  const modal = document.getElementById('card-selection-modal');
+  const title = document.getElementById('card-selection-modal-title');
+  const body = document.getElementById('card-selection-modal-body');
+  if (!modal || !title || !body) return;
+
+  title.innerHTML = `🛏️ 夜間擔架：從棄牌區選擇 1 張寶可夢或基本能量加入手牌`;
+
+  body.innerHTML = `
+    <div style="background: rgba(30, 41, 59, 0.7); border: 1px solid #475569; border-radius: 12px; padding: 14px;">
+      <div style="font-weight: 800; font-size: 1rem; color: #22d3ee; margin-bottom: 10px;">
+        請從棄牌區選擇 1 張「寶可夢卡」或「基本能量卡」（共 ${candidates.length} 張可回收）
+      </div>
+      <div id="ns-discard-grid" style="display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: 10px; max-height: 280px; overflow-y: auto; padding: 4px;">
+        ${candidates.map(c => `
+          <div class="ub-card-choice ns-item" id="ns-item-${c.instanceId}" onclick="selectNightStretcherTarget('${c.instanceId}')" style="cursor: pointer; position: relative; border-radius: 8px; border: 2px solid #334155; background: #0f172a; padding: 6px; text-align: center;">
+            <div style="height: 95px; overflow: hidden; border-radius: 6px; margin-bottom: 6px; display: flex; align-items: center; justify-content: center; background: #1e293b;">
+              <span style="font-size: 2rem;">${c.supertype === 'energy' ? '⚡' : '🐾'}</span>
+            </div>
+            <div style="font-size: 0.8rem; font-weight: bold; color: #f8fafc;">${c.name}</div>
+            <div style="font-size: 0.7rem; color: #22d3ee;">${c.supertype === 'energy' ? '基本能量卡' : '寶可夢卡'}</div>
+            <div class="ns-badge" style="display: none; position: absolute; top: 4px; right: 4px; background: #06b6d4; color: #fff; font-size: 0.65rem; font-weight: bold; padding: 2px 6px; border-radius: 4px;">✓ 回收</div>
+          </div>
+        `).join('')}
+      </div>
+    </div>
+  `;
+
+  updateNightStretcherUI();
+  modal.classList.add('active');
+}
+
+function selectNightStretcherTarget(cId) {
+  searchModalState.selectedTargetId = cId;
+  updateNightStretcherUI();
+}
+
+function updateNightStretcherUI() {
+  const grid = document.getElementById('ns-discard-grid');
+  if (grid) {
+    grid.querySelectorAll('.ns-item').forEach(el => {
+      const cId = el.id.replace('ns-item-', '');
+      const isSel = searchModalState.selectedTargetId === cId;
+      el.style.borderColor = isSel ? '#06b6d4' : '#334155';
+      el.style.background = isSel ? 'rgba(6, 182, 212, 0.2)' : '#0f172a';
+      const b = el.querySelector('.ns-badge');
+      if (b) b.style.display = isSel ? 'block' : 'none';
+    });
+  }
+  const confirmBtn = document.getElementById('card-selection-confirm-btn');
+  if (confirmBtn) {
+    const ready = Boolean(searchModalState.selectedTargetId);
+    confirmBtn.disabled = !ready;
+    confirmBtn.className = ready ? 'btn btn-primary' : 'btn btn-secondary';
+    confirmBtn.style.background = ready ? 'linear-gradient(135deg, #06b6d4, #0284c7)' : '#475569';
+    confirmBtn.style.color = '#fff';
+    confirmBtn.textContent = ready ? '🛏️ 確認回收該卡牌加入手牌' : '請選擇 1 張要回收的寶可夢或基本能量';
+    confirmBtn.onclick = ready ? confirmNightStretcherAction : null;
+  }
+}
+
+function confirmNightStretcherAction() {
+  const payload = {
+    cardInstanceId: searchModalState.cardInstanceId,
+    targetCardId: searchModalState.selectedTargetId
+  };
+  sfx.playCard();
+  closeCardSelectionModal();
+  sendGameAction('play_item', payload);
+}
+
 // 熔蟻獸 招式【舔舔捕捉】選牌 Modal：從牌庫選擇【火】寶可夢與「基本火能量」合計最多 3 張
 function openLickCatchModal(attackIndex) {
   if (!currentGameState) return;
@@ -2735,42 +3065,81 @@ function initP2PHost(roomCode, hostDeckSlot) {
       console.log('Opponent connected to P2P Host:', conn.peer);
       p2pConnection = conn;
       isP2PHost = true;
+      p2pRoomCode = roomCode;
+      updateP2PStatusUI('🟢 P2P 已連線（房主）', '#34d399');
+      startP2PHeartbeat();
+
+      conn.on('close', () => {
+        updateP2PStatusUI('🟡 對手連線中斷，等待重連...', '#fbbf24');
+      });
 
       conn.on('data', (data) => {
-        console.log('Host received P2P data:', data);
-        if (data.type === 'guest_join') {
-          // Initialize battle engine on host
-          const guestDeckSlot = data.deckSlot || 2;
-          const decks = window.getLocalDecks ? window.getLocalDecks() : [];
-          const d1 = decks.find(d => d.slot === hostDeckSlot) || decks[0];
-          const d2 = decks.find(d => d.slot === guestDeckSlot) || decks[1];
-          const gameId = `p2p_room_${roomCode}_${Date.now()}`;
-
-          p2pGame = new window.StandaloneGame(gameId, d1, d2, false);
-
-          // Send game_start to Guest (輕量化封包瞬間傳送)
-          conn.send({
-            type: 'game_start',
-            gameId,
-            playerIndex: 1,
-            state: stripStateForP2P(p2pGame.getState(1))
-          });
-
-          // Transition Host to battle
-          onRoomGameStart(gameId, 0, p2pGame.getState(0));
-        } else if (data.type === 'action') {
-          if (p2pGame) {
-            const res = executeP2PAction(p2pGame, 1, data.actionType, data.payload);
-            if (res && !res.success) {
-              conn.send({ type: 'error', message: res.message });
+        try {
+          if (!data || typeof data !== 'object') return;
+          if (data.type === 'ping') {
+            conn.send({ type: 'pong', ts: data.ts });
+            return;
+          }
+          if (data.type === 'pong') {
+            updateP2PStatusUI('🟢 P2P 連線穩定（房主）', '#34d399');
+            return;
+          }
+          if (data.type === 'rejoin' || data.type === 'sync_request') {
+            if (p2pGame) {
+              conn.send({ type: 'state', state: stripStateForP2P(p2pGame.getState(1)) });
+              updateP2PStatusUI('🟢 P2P 已重新同步', '#34d399');
+            }
+            return;
+          }
+          if (data.type === 'guest_join') {
+            // 若對戰已在進行中（對手重連），直接補送目前狀態不重開！
+            if (p2pGame && currentGameId && currentGameId.startsWith('p2p_room_')) {
+              conn.send({
+                type: 'game_start',
+                gameId: currentGameId,
+                playerIndex: 1,
+                state: stripStateForP2P(p2pGame.getState(1))
+              });
               return;
             }
-            const stateForGuest = stripStateForP2P(p2pGame.getState(1));
-            const stateForHost = p2pGame.getState(0);
-            // 優先立刻送回輕量化狀態給 Guest (iPad)，再非同步重繪 Host 畫面
-            conn.send({ type: 'state', state: stateForGuest });
-            currentGameState = stateForHost;
-            requestAnimationFrame(() => renderGameState(stateForHost));
+            const guestDeckSlot = data.deckSlot || 2;
+            const decks = window.getLocalDecks ? window.getLocalDecks() : [];
+            const d1 = decks.find(d => d.slot === hostDeckSlot) || decks[0];
+            const d2 = decks.find(d => d.slot === guestDeckSlot) || decks[1];
+            const gameId = `p2p_room_${roomCode}_${Date.now()}`;
+
+            p2pGame = new window.StandaloneGame(gameId, d1, d2, false);
+
+            // Send game_start to Guest (輕量化封包瞬間傳送)
+            conn.send({
+              type: 'game_start',
+              gameId,
+              playerIndex: 1,
+              state: stripStateForP2P(p2pGame.getState(1))
+            });
+
+            // Transition Host to battle
+            onRoomGameStart(gameId, 0, p2pGame.getState(0));
+          } else if (data.type === 'action') {
+            if (p2pGame) {
+              const res = executeP2PAction(p2pGame, 1, data.actionType, data.payload);
+              if (res && !res.success) {
+                conn.send({ type: 'error', message: res.message });
+                return;
+              }
+              const stateForGuest = stripStateForP2P(p2pGame.getState(1));
+              const stateForHost = p2pGame.getState(0);
+              // 優先立刻送回輕量化狀態給 Guest (iPad)，再非同步重繪 Host 畫面
+              conn.send({ type: 'state', state: stateForGuest });
+              currentGameState = stateForHost;
+              requestAnimationFrame(() => renderGameState(stateForHost));
+            }
+          }
+        } catch (err) {
+          console.error('Host P2P data handler error:', err);
+          try { conn.send({ type: 'error', message: '處理動作時發生錯誤，已自動同步最新盤面' }); } catch (e) {}
+          if (p2pGame) {
+            try { conn.send({ type: 'state', state: stripStateForP2P(p2pGame.getState(1)) }); } catch (e) {}
           }
         }
       });
@@ -2857,42 +3226,86 @@ async function joinOnlineRoom(codeToJoin = null) {
         }
       });
 
+      p2pRoomCode = roomCode;
       p2pPeer.on('open', () => {
         const targetPeerId = `ptcg-room-${roomCode}`;
         const conn = p2pPeer.connect(targetPeerId, { reliable: true, serialization: 'json' });
-        p2pConnection = conn;
-        isP2PHost = false;
-
-        conn.on('open', () => {
-          console.log('Connected to Host WebRTC DataChannel successfully!');
-          const myUser = JSON.parse(localStorage.getItem('ptcg_user') || '{}');
-          conn.send({
-            type: 'guest_join',
-            roomCode,
-            deckSlot,
-            guestName: myUser.name || '挑戰者'
-          });
-        });
-
-        conn.on('data', (data) => {
-          if (data.type === 'game_start') {
-            if (btn) {
-              btn.disabled = false;
-              btn.textContent = '🚪 輸入代碼加入對戰';
-            }
-            onRoomGameStart(data.gameId, 1, data.state);
-          } else if (data.type === 'state') {
-            currentGameState = data.state;
-            renderGameState(data.state);
-          } else if (data.type === 'error' && data.message) {
-            alert('操作提示：' + data.message);
-          }
-        });
+        attachGuestP2PConnHandlers(conn, false, roomCode, deckSlot, btn);
+      });
+      p2pPeer.on('disconnected', () => {
+        if (currentGameId && currentGameId.startsWith('p2p_room_')) {
+          attemptP2PReconnect();
+        }
       });
     } catch (e) {
       console.warn('Guest PeerJS error:', e);
     }
   }
+
+  function attachGuestP2PConnHandlers(conn, isRejoin, rCode, dSlot, joinBtn) {
+    p2pConnection = conn;
+    isP2PHost = false;
+
+    conn.on('open', () => {
+      p2pReconnecting = false;
+      updateP2PStatusUI('🟢 P2P 連線穩定', '#34d399');
+      startP2PHeartbeat();
+      if (isRejoin) {
+        conn.send({ type: 'rejoin' });
+      } else {
+        const myUser = JSON.parse(localStorage.getItem('ptcg_user') || '{}');
+        conn.send({
+          type: 'guest_join',
+          roomCode: rCode,
+          deckSlot: dSlot,
+          guestName: myUser.name || '挑戰者'
+        });
+      }
+    });
+
+    conn.on('close', () => {
+      if (currentGameId && currentGameId.startsWith('p2p_room_') && (!currentGameState || currentGameState.status !== 'finished')) {
+        attemptP2PReconnect();
+      }
+    });
+
+    conn.on('error', () => {
+      p2pReconnecting = false;
+      if (currentGameId && currentGameId.startsWith('p2p_room_')) {
+        updateP2PStatusUI('🟡 連線異常，點「同步盤面」重連', '#fbbf24');
+      }
+    });
+
+    conn.on('data', (data) => {
+      if (!data || typeof data !== 'object') return;
+      if (data.type === 'ping') {
+        try { conn.send({ type: 'pong', ts: data.ts }); } catch (e) {}
+        return;
+      }
+      if (data.type === 'pong') {
+        updateP2PStatusUI('🟢 P2P 連線穩定', '#34d399');
+        return;
+      }
+      if (p2pActionRetryTimer) {
+        clearTimeout(p2pActionRetryTimer);
+        p2pActionRetryTimer = null;
+      }
+      if (data.type === 'game_start') {
+        if (joinBtn) {
+          joinBtn.disabled = false;
+          joinBtn.textContent = '🚪 輸入代碼加入對戰';
+        }
+        onRoomGameStart(data.gameId, 1, data.state);
+      } else if (data.type === 'state') {
+        updateP2PStatusUI('🟢 P2P 連線穩定', '#34d399');
+        currentGameState = data.state;
+        renderGameState(data.state);
+      } else if (data.type === 'error' && data.message) {
+        alert('操作提示：' + data.message);
+      }
+    });
+  }
+  window.attachGuestP2PConnHandlers = attachGuestP2PConnHandlers;
 
   // 2. Local Backend Server Fallback
   try {

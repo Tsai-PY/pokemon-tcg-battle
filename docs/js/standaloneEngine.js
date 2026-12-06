@@ -3201,6 +3201,68 @@ function findCardByName(rawName) {
         return { success: true };
       }
 
+      const isPoffin = previewItem.id === 'buddy_buddy_poffin' || (previewItem.name && (previewItem.name.includes('好友寶芬') || previewItem.name.includes('好朋友寶芬')));
+      if (isPoffin) {
+        const openSlots = Math.max(0, 5 - p.bench.length);
+        if (openSlots === 0) {
+          return { success: false, message: '備戰區已滿（上限 5 隻），無法使用好友寶芬！' };
+        }
+        const item = p.hand.splice(idx, 1)[0];
+        p.discard.push(item);
+        const isHp70Basic = (c) =>
+          c && c.supertype === 'pokemon' &&
+          Array.isArray(c.subtypes) && c.subtypes.includes('Basic') &&
+          (typeof c.hp === 'number' ? c.hp <= 70 : false);
+        const maxPick = Math.min(2, openSlots);
+        const targetIds = (params && Array.isArray(params.targetCardIds)) ? params.targetCardIds.slice(0, maxPick) : [];
+        const placedNames = [];
+        if (targetIds.length > 0) {
+          targetIds.forEach(tId => {
+            if (p.bench.length >= 5) return;
+            const tIdx = p.deck.findIndex(c => c.instanceId === tId && isHp70Basic(c));
+            if (tIdx !== -1) {
+              const mon = p.deck.splice(tIdx, 1)[0];
+              p.bench.push({ ...mon, attachedEnergy: [], attachedTool: null, damage: 0, statusConditions: [], turnPlayed: this.turnNumber });
+              placedNames.push(mon.name);
+            }
+          });
+        } else if (!params || !Array.isArray(params.targetCardIds)) {
+          for (let k = 0; k < maxPick; k++) {
+            const autoIdx = p.deck.findIndex(isHp70Basic);
+            if (autoIdx === -1) break;
+            const mon = p.deck.splice(autoIdx, 1)[0];
+            p.bench.push({ ...mon, attachedEnergy: [], attachedTool: null, damage: 0, statusConditions: [], turnPlayed: this.turnNumber });
+            placedNames.push(mon.name);
+          }
+        }
+        p.deck = this._shuffle(p.deck);
+        if (placedNames.length > 0) {
+          this.log(`🍞「${item.name}」：${p.name} 從牌庫選擇了「${placedNames.join('」、「')}」（HP 70 以下基礎寶可夢）放置於備戰區，並重洗牌庫！`);
+        } else {
+          this.log(`🍞「${item.name}」：${p.name} 檢索牌庫後未放置寶可夢，並重洗牌庫。`);
+        }
+        return { success: true };
+      }
+
+      const isNightStretcher = previewItem.id === 'night_stretcher' || (previewItem.name && previewItem.name.includes('夜間擔架'));
+      if (isNightStretcher) {
+        const isEligible = (c) =>
+          c && (c.supertype === 'pokemon' || (c.supertype === 'energy' && !(c.subtypes && c.subtypes.includes('Special'))));
+        const dIdx = (params && params.targetCardId)
+          ? p.discard.findIndex(c => c.instanceId === params.targetCardId && isEligible(c))
+          : p.discard.findIndex(isEligible);
+        if (dIdx === -1) {
+          return { success: false, message: '棄牌區中沒有寶可夢卡或基本能量卡，無法使用夜間擔架！' };
+        }
+        const item = p.hand.splice(idx, 1)[0];
+        const recovered = p.discard.splice(dIdx, 1)[0];
+        p.discard.push(item);
+        const cleanCard = { ...recovered, attachedEnergy: [], attachedTool: null, damage: 0, statusConditions: [], maxHpBonus: 0 };
+        p.hand.push(cleanCard);
+        this.log(`🛏️「夜間擔架」：${p.name} 從棄牌區選擇了「${cleanCard.name}」給對手看過後加入手牌！`);
+        return { success: true };
+      }
+
       const isRareCandy = previewItem.id === 'rare_candy' || previewItem.effect === 'rare_candy_evolve' || (previewItem.name && previewItem.name.includes('神奇糖果'));
       if (isRareCandy) {
         if (this.turnNumber <= 2) {

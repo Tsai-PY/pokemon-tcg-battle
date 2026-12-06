@@ -557,6 +557,10 @@
             <div>
               <div class="turn-number" id="battle-turn-label">第 1 回合</div>
               <div class="active-player-name" id="battle-current-player-label">輪到：玩家回合</div>
+              <div id="p2p-sync-bar" style="display: none; margin-top: 6px; align-items: center; gap: 6px; flex-wrap: wrap;">
+                <span id="p2p-status-dot" style="font-size: 0.78rem; color: #34d399; font-weight: bold;">🟢 連線穩定</span>
+                <button type="button" class="btn btn-secondary btn-sm" onclick="requestP2PManualSync()" style="padding: 2px 8px; font-size: 0.75rem;">🔄 同步盤面</button>
+              </div>
             </div>
             <button class="btn btn-secondary btn-sm" id="surrender-btn">離開對戰</button>
           </div>
@@ -805,13 +809,13 @@
   <!-- Scripts -->
   <script src="js/vendor/peerjs.min.js"></script>
   <script>if (typeof Peer === 'undefined') { document.write('<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"><\/script>'); }</script>
-  <script src="js/standaloneEngine.js?v=20261205_01"></script>
-  <script src="js/cardAssets.js?v=20261205_01"></script>
-  <script src="js/cardLibrary.js?v=20261205_01"></script>
-  <script src="js/deckBuilder.js?v=20261205_01"></script>
-  <script src="js/admin.js?v=20261205_01"></script>
-  <script src="js/gameClient.js?v=20261205_01"></script>
-  <script src="js/deviceSync.js?v=20261205_01"></script>
-  <script src="js/app.js?v=20261205_01"></script>
+  <script src="js/standaloneEngine.js?v=20261206_01"></script>
+  <script src="js/cardAssets.js?v=20261206_01"></script>
+  <script src="js/cardLibrary.js?v=20261206_01"></script>
+  <script src="js/deckBuilder.js?v=20261206_01"></script>
+  <script src="js/admin.js?v=20261206_01"></script>
+  <script src="js/gameClient.js?v=20261206_01"></script>
+  <script src="js/deviceSync.js?v=20261206_01"></script>
+  <script src="js/app.js?v=20261206_01"></script>
 </body>
 </html>

@@ -783,6 +783,45 @@ assert.strictEqual(ixP0.bench[0].attachedEnergy.length, 0, '備戰區丟棄的 1
 assert.strictEqual(ixP0.discard.length, 3, '棄牌區應收到 3 張被丟棄的火能量');
 console.log('✓ 超級噴火龍Xex【烈獄狂火X】丟棄場上 3 張火能量打出 270 點爆發傷害驗證全數通過！');
 
+console.log('\n[Test 21] 測試物品卡「好友寶芬」（牌庫選最多 2 張 HP≤70 基礎放備戰）與「夜間擔架」（棄牌區回收 1 張寶可夢或基本能量）...');
+const pnGame = new PTCGGame(
+  'pn_test',
+  { name: '玩家A', deck: { cardEntries: [] } },
+  { name: '玩家B', deck: { cardEntries: [] } }
+);
+const pnP0 = pnGame.players[0];
+pnGame.turnNumber = 2;
+pnGame.activePlayerIndex = 0;
+pnP0.bench = [];
+pnP0.hand = [
+  { instanceId: 'pof_1', id: 'buddy_buddy_poffin', name: '好友寶芬', supertype: 'trainer', subtypes: ['Item'] },
+  { instanceId: 'ns_1', id: 'night_stretcher', name: '夜間擔架', supertype: 'trainer', subtypes: ['Item'] }
+];
+pnP0.deck = [
+  { instanceId: 'b70_1', name: '利牙魚', supertype: 'pokemon', subtypes: ['Basic'], hp: 70 },
+  { instanceId: 'b70_2', name: '毒電嬰', supertype: 'pokemon', subtypes: ['Basic'], hp: 70 },
+  { instanceId: 'b80_1', name: '小火龍', supertype: 'pokemon', subtypes: ['Basic'], hp: 80 },
+  { instanceId: 's1_x', name: '火恐龍', supertype: 'pokemon', subtypes: ['Stage 1'], hp: 110 }
+];
+pnP0.discard = [
+  { instanceId: 'disc_sup', name: '小光', supertype: 'trainer', subtypes: ['Supporter'] },
+  { instanceId: 'disc_mon', name: '超級巨牙鯊ex', supertype: 'pokemon', subtypes: ['Stage 1', 'ex'], hp: 330, damage: 150 }
+];
+
+// 1. 好友寶芬：嘗試選取 HP 70 利牙魚、HP 70 毒電嬰，以及超標 HP 80 小火龍（應只放 2 張 HP≤70）
+const pofRes = pnGame.playItem(0, 'pof_1', { targetCardIds: ['b70_1', 'b70_2', 'b80_1'] });
+assert(pofRes.success, '好友寶芬應成功發動');
+assert.strictEqual(pnP0.bench.length, 2, '好友寶芬應將 2 張 HP≤70 基礎寶可夢放置於備戰區');
+assert(pnP0.bench.every(b => b.hp <= 70), '放置的寶可夢應皆為 HP 70 以下');
+
+// 2. 夜間擔架：從棄牌區回收「超級巨牙鯊ex」回手牌並重置傷害為 0
+const nsRes = pnGame.playItem(0, 'ns_1', { targetCardId: 'disc_mon' });
+assert(nsRes.success, '夜間擔架回收棄牌區寶可夢應成功');
+const recoveredMon = pnP0.hand.find(c => c.instanceId === 'disc_mon');
+assert(recoveredMon, '超級巨牙鯊ex應成功回到手牌');
+assert.strictEqual(recoveredMon.damage, 0, '回到手牌的寶可夢傷害應歸零');
+console.log('✓ 「好友寶芬」與「夜間擔架」規則驗證全數通過！');
+
 console.log('\n=================================================');
 console.log('🎉 所有單元測試與 PTCG 遊戲規則規範皆 100% 通過！');
 console.log('=================================================');
