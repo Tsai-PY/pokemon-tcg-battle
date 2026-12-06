@@ -171,6 +171,23 @@ let p2pRoomCode = null;
 let p2pHeartbeatTimer = null;
 let p2pActionRetryTimer = null;
 let p2pReconnecting = false;
+let p2pStateSeq = 0;
+let lastReceivedStateSeq = 0;
+
+function resetP2PSession() {
+  if (p2pHeartbeatTimer) { clearInterval(p2pHeartbeatTimer); p2pHeartbeatTimer = null; }
+  if (p2pActionRetryTimer) { clearTimeout(p2pActionRetryTimer); p2pActionRetryTimer = null; }
+  if (p2pConnection) { try { p2pConnection.close(); } catch (e) {} p2pConnection = null; }
+  if (p2pPeer) { try { p2pPeer.destroy(); } catch (e) {} p2pPeer = null; }
+  isP2PHost = false;
+  p2pGame = null;
+  p2pRoomCode = null;
+  p2pReconnecting = false;
+  p2pStateSeq = 0;
+  lastReceivedStateSeq = 0;
+  const bar = document.getElementById('p2p-sync-bar');
+  if (bar) bar.style.display = 'none';
+}
 
 function updateP2PStatusUI(text, color = '#34d399') {
   const bar = document.getElementById('p2p-sync-bar');
@@ -283,8 +300,23 @@ function attachGuestP2PConnHandlers(conn, isRejoin, rCode, dSlot, joinBtn) {
           joinBtn.disabled = false;
           joinBtn.textContent = '🚪 輸入代碼加入對戰';
         }
+        lastReceivedStateSeq = data.stateSeq || 1;
         onRoomGameStart(data.gameId, 1, data.state);
       } else if (data.type === 'state') {
+        // 嚴格驗證場次 ID、玩家視角與狀態序號，防止舊封包或錯位視角弄亂手牌與盤面！
+        if (data.gameId && currentGameId && data.gameId !== currentGameId) {
+          console.warn('Ignored mismatched P2P gameId state:', data.gameId, 'expected:', currentGameId);
+          return;
+        }
+        if (typeof data.forPlayerIndex === 'number' && data.forPlayerIndex !== currentPlayerIndex) {
+          console.warn('Ignored mismatched P2P playerIndex:', data.forPlayerIndex, 'expected:', currentPlayerIndex);
+          return;
+        }
+        if (typeof data.stateSeq === 'number' && data.stateSeq < lastReceivedStateSeq) {
+          console.warn('Ignored stale P2P stateSeq:', data.stateSeq, '<', lastReceivedStateSeq);
+          return;
+        }
+        if (typeof data.stateSeq === 'number') lastReceivedStateSeq = data.stateSeq;
         updateP2PStatusUI('🟢 P2P 連線穩定', '#34d399');
         currentGameState = data.state;
         renderGameState(data.state);
@@ -310,19 +342,25 @@ window.addEventListener('online', () => {
 });
 
 function requestP2PManualSync() {
-  if (isP2PHost && p2pGame) {
+  if (isP2PHost && p2pGame && p2pGame.id === currentGameId) {
     const hostState = p2pGame.getState(0);
     currentGameState = hostState;
     renderGameState(hostState);
     if (p2pConnection && p2pConnection.open) {
-      p2pConnection.send({ type: 'state', state: stripStateForP2P(p2pGame.getState(1)) });
-      updateP2PStatusUI('🟢 已強制同步給對手', '#34d399');
+      p2pConnection.send({
+        type: 'state',
+        gameId: p2pGame.id,
+        forPlayerIndex: 1,
+        stateSeq: p2pStateSeq,
+        state: stripStateForP2P(p2pGame.getState(1))
+      });
+      updateP2PStatusUI('🟢 已同步最新盤面給對手', '#34d399');
     } else {
       updateP2PStatusUI('🟡 等待對手自動重連...', '#fbbf24');
     }
   } else {
     if (p2pConnection && p2pConnection.open) {
-      p2pConnection.send({ type: 'sync_request' });
+      p2pConnection.send({ type: 'sync_request', gameId: currentGameId });
       updateP2PStatusUI('🟡 正在拉取最新盤面...', '#fbbf24');
     } else {
       p2pReconnecting = false;
@@ -435,10 +473,17 @@ async function sendGameAction(actionType, payload = {}) {
           alert('操作提示：' + actionRes.message);
           return;
         }
+        p2pStateSeq++;
         const hostState = p2pGame.getState(0);
         if (p2pConnection && p2pConnection.open) {
           const guestState = stripStateForP2P(p2pGame.getState(1));
-          p2pConnection.send({ type: 'state', state: guestState });
+          p2pConnection.send({
+            type: 'state',
+            gameId: p2pGame.id,
+            forPlayerIndex: 1,
+            stateSeq: p2pStateSeq,
+            state: guestState
+          });
         }
         currentGameState = hostState;
         requestAnimationFrame(() => renderGameState(hostState));
@@ -3199,6 +3244,9 @@ document.addEventListener('DOMContentLoaded', () => {
   if (surrenderBtn) surrenderBtn.addEventListener('click', () => {
     if (confirm('確定要離開並退出當前對戰嗎？')) {
       stopBattlePolling();
+      resetP2PSession();
+      currentGameId = null;
+      currentGameState = null;
       switchView('view-decks');
     }
   });
@@ -3274,9 +3322,9 @@ function initP2PHost(roomCode, hostDeckSlot) {
     return;
   }
   try {
-    if (p2pPeer) {
-      try { p2pPeer.destroy(); } catch (e) {}
-    }
+    resetP2PSession();
+    p2pRoomCode = roomCode;
+    isP2PHost = true;
     const peerId = `ptcg-room-${roomCode}`;
     p2pPeer = new Peer(peerId, {
       debug: 1,
@@ -3317,19 +3365,26 @@ function initP2PHost(roomCode, hostDeckSlot) {
             return;
           }
           if (data.type === 'rejoin' || data.type === 'sync_request') {
-            if (p2pGame) {
-              conn.send({ type: 'state', state: stripStateForP2P(p2pGame.getState(1)) });
+            if (p2pGame && p2pGame.id === currentGameId) {
+              conn.send({
+                type: 'state',
+                gameId: p2pGame.id,
+                forPlayerIndex: 1,
+                stateSeq: p2pStateSeq,
+                state: stripStateForP2P(p2pGame.getState(1))
+              });
               updateP2PStatusUI('🟢 P2P 已重新同步', '#34d399');
             }
             return;
           }
           if (data.type === 'guest_join') {
-            // 若對戰已在進行中（對手重連），直接補送目前狀態不重開！
-            if (p2pGame && currentGameId && currentGameId.startsWith('p2p_room_')) {
+            // 僅當同一房間代碼的對戰已在進行中才視為斷線重連
+            if (p2pGame && currentGameId && currentGameId.startsWith(`p2p_room_${roomCode}_`)) {
               conn.send({
                 type: 'game_start',
                 gameId: currentGameId,
                 playerIndex: 1,
+                stateSeq: p2pStateSeq,
                 state: stripStateForP2P(p2pGame.getState(1))
               });
               return;
@@ -3341,12 +3396,14 @@ function initP2PHost(roomCode, hostDeckSlot) {
             const gameId = `p2p_room_${roomCode}_${Date.now()}`;
 
             p2pGame = new window.StandaloneGame(gameId, d1, d2, false);
+            p2pStateSeq = 1;
 
             // Send game_start to Guest (輕量化封包瞬間傳送)
             conn.send({
               type: 'game_start',
               gameId,
               playerIndex: 1,
+              stateSeq: p2pStateSeq,
               state: stripStateForP2P(p2pGame.getState(1))
             });
 
@@ -3359,10 +3416,17 @@ function initP2PHost(roomCode, hostDeckSlot) {
                 conn.send({ type: 'error', message: res.message });
                 return;
               }
+              p2pStateSeq++;
               const stateForGuest = stripStateForP2P(p2pGame.getState(1));
               const stateForHost = p2pGame.getState(0);
               // 優先立刻送回輕量化狀態給 Guest (iPad)，再非同步重繪 Host 畫面
-              conn.send({ type: 'state', state: stateForGuest });
+              conn.send({
+                type: 'state',
+                gameId: p2pGame.id,
+                forPlayerIndex: 1,
+                stateSeq: p2pStateSeq,
+                state: stateForGuest
+              });
               currentGameState = stateForHost;
               requestAnimationFrame(() => renderGameState(stateForHost));
             }
