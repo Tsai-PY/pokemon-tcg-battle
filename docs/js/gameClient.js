@@ -227,6 +227,88 @@ function attemptP2PReconnect() {
   }
 }
 
+function attachGuestP2PConnHandlers(conn, isRejoin, rCode, dSlot, joinBtn) {
+  p2pConnection = conn;
+  isP2PHost = false;
+
+  conn.on('open', () => {
+    p2pReconnecting = false;
+    updateP2PStatusUI('🟢 P2P 連線穩定', '#34d399');
+    startP2PHeartbeat();
+    if (isRejoin) {
+      conn.send({ type: 'rejoin' });
+    } else {
+      const myUser = JSON.parse(localStorage.getItem('ptcg_user') || '{}');
+      conn.send({
+        type: 'guest_join',
+        roomCode: rCode,
+        deckSlot: dSlot,
+        guestName: myUser.name || '挑戰者'
+      });
+    }
+  });
+
+  conn.on('close', () => {
+    if (p2pConnection !== conn) return;
+    if (currentGameId && currentGameId.startsWith('p2p_room_') && (!currentGameState || currentGameState.status !== 'finished')) {
+      attemptP2PReconnect();
+    }
+  });
+
+  conn.on('error', () => {
+    p2pReconnecting = false;
+    if (p2pConnection !== conn) return;
+    if (currentGameId && currentGameId.startsWith('p2p_room_')) {
+      updateP2PStatusUI('🟡 連線異常，點「同步盤面」重連', '#fbbf24');
+    }
+  });
+
+  conn.on('data', (data) => {
+    try {
+      if (!data || typeof data !== 'object') return;
+      if (data.type === 'ping') {
+        try { conn.send({ type: 'pong', ts: data.ts }); } catch (e) {}
+        return;
+      }
+      if (data.type === 'pong') {
+        updateP2PStatusUI('🟢 P2P 連線穩定', '#34d399');
+        return;
+      }
+      if (p2pActionRetryTimer) {
+        clearTimeout(p2pActionRetryTimer);
+        p2pActionRetryTimer = null;
+      }
+      if (data.type === 'game_start') {
+        if (joinBtn) {
+          joinBtn.disabled = false;
+          joinBtn.textContent = '🚪 輸入代碼加入對戰';
+        }
+        onRoomGameStart(data.gameId, 1, data.state);
+      } else if (data.type === 'state') {
+        updateP2PStatusUI('🟢 P2P 連線穩定', '#34d399');
+        currentGameState = data.state;
+        renderGameState(data.state);
+      } else if (data.type === 'error' && data.message) {
+        alert('操作提示：' + data.message);
+      }
+    } catch (e) {
+      console.error('Guest P2P data handler error:', e);
+    }
+  });
+}
+
+// iPad 喚醒／切回分頁或網路恢復時自動同步盤面，防止卡在「思考中...」
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && currentGameId && currentGameId.startsWith('p2p_room_') && (!currentGameState || currentGameState.status !== 'finished')) {
+    requestP2PManualSync();
+  }
+});
+window.addEventListener('online', () => {
+  if (currentGameId && currentGameId.startsWith('p2p_room_') && (!currentGameState || currentGameState.status !== 'finished')) {
+    requestP2PManualSync();
+  }
+});
+
 function requestP2PManualSync() {
   if (isP2PHost && p2pGame) {
     const hostState = p2pGame.getState(0);
@@ -307,18 +389,23 @@ function stripStateForP2P(state) {
 }
 
 function executeP2PAction(g, pIdx, actionType, payload) {
-  let res = { success: false, message: '未知操作' };
-  if (actionType === 'bench') res = g.playBasic(pIdx, payload.cardInstanceId);
-  else if (actionType === 'attach_energy') res = g.attachEnergy(pIdx, payload.cardInstanceId, payload.targetSlot);
-  else if (actionType === 'attach_tool') res = g.attachTool(pIdx, payload.cardInstanceId, payload.targetSlot);
-  else if (actionType === 'evolve') res = g.evolve(pIdx, payload.cardInstanceId, payload.targetSlot);
-  else if (actionType === 'play_item') res = g.playItem(pIdx, payload.cardInstanceId, payload.params || payload);
-  else if (actionType === 'play_supporter') res = g.playSupporter(pIdx, payload.cardInstanceId, payload.params || payload);
-  else if (actionType === 'use_ability') res = g.useAbility(pIdx, payload.params || payload);
-  else if (actionType === 'retreat') res = g.retreat(pIdx, payload.benchIndex);
-  else if (actionType === 'attack') res = g.attack(pIdx, payload.attackIndex || 0, payload.params || payload);
-  else if (actionType === 'end_turn') { g.nextTurn(); res = { success: true }; }
-  return res;
+  try {
+    let res = { success: false, message: '未知操作' };
+    if (actionType === 'bench') res = g.playBasic(pIdx, payload.cardInstanceId);
+    else if (actionType === 'attach_energy') res = g.attachEnergy(pIdx, payload.cardInstanceId, payload.targetSlot);
+    else if (actionType === 'attach_tool') res = g.attachTool(pIdx, payload.cardInstanceId, payload.targetSlot);
+    else if (actionType === 'evolve') res = g.evolve(pIdx, payload.cardInstanceId, payload.targetSlot);
+    else if (actionType === 'play_item') res = g.playItem(pIdx, payload.cardInstanceId, payload.params || payload);
+    else if (actionType === 'play_supporter') res = g.playSupporter(pIdx, payload.cardInstanceId, payload.params || payload);
+    else if (actionType === 'use_ability') res = g.useAbility(pIdx, payload.params || payload);
+    else if (actionType === 'retreat') res = g.retreat(pIdx, payload.benchIndex);
+    else if (actionType === 'attack') res = g.attack(pIdx, payload.attackIndex || 0, payload.params || payload);
+    else if (actionType === 'end_turn') { g.nextTurn(); res = { success: true }; }
+    return res;
+  } catch (err) {
+    console.error('executeP2PAction error:', err);
+    return { success: false, message: '執行操作時發生例外：' + (err.message || err) };
+  }
 }
 
 let isAttackActionInFlight = false;
@@ -811,6 +898,8 @@ function inspectCard(card, location, slotIndex = null) {
           actionsHtml += `<button class="btn btn-warning" onclick="openFirebreatherModal('${card.instanceId}')" style="font-weight: 800; background: linear-gradient(135deg, #ef4444, #dc2626); color: #fff; box-shadow: 0 0 12px rgba(239, 68, 68, 0.4);">🔥 使用吹火人（從牌庫選最多 7 張基本火能量）</button>`;
         } else if (card.id === 'dawn_supporter' || (card.name && card.name.includes('小光'))) {
           actionsHtml += `<button class="btn btn-warning" onclick="openDawnModal('${card.instanceId}')" style="font-weight: 800; background: linear-gradient(135deg, #ec4899, #db2777); color: #fff; box-shadow: 0 0 12px rgba(236, 72, 153, 0.4);">🌟 使用小光（從牌庫選基礎、1階、2階寶可夢各 1 張）</button>`;
+        } else if (card.id === 'hilda_supporter' || (card.name && card.name.includes('鬥子'))) {
+          actionsHtml += `<button class="btn btn-warning" onclick="openHildaModal('${card.instanceId}')" style="font-weight: 800; background: linear-gradient(135deg, #8b5cf6, #6d28d9); color: #fff; box-shadow: 0 0 12px rgba(139, 92, 246, 0.4);">🧢 使用鬥子（從牌庫選進化寶可夢與能量卡各 1 張）</button>`;
         } else {
           actionsHtml += `<button class="btn btn-primary" onclick="doPlaySupporter('${card.instanceId}')">👤 使用此支援者卡</button>`;
         }
@@ -2015,8 +2104,150 @@ function doPlaySupporter(cardInstanceId) {
     openDawnModal(cardInstanceId);
     return;
   }
+  if (card && (card.id === 'hilda_supporter' || (card.name && card.name.includes('鬥子')))) {
+    openHildaModal(cardInstanceId);
+    return;
+  }
   sfx.playCard();
   sendGameAction('play_supporter', { cardInstanceId });
+}
+
+// 鬥子 Modal：從牌庫選擇「進化寶可夢卡」與「能量卡」各 1 張加入手牌並重洗牌庫
+function openHildaModal(cardInstanceId) {
+  closeCardActionModal();
+  if (!currentGameState) return;
+  const player = currentGameState.players[currentPlayerIndex];
+  if (!player) return;
+
+  const deckCards = player.deckCards || [];
+  const evoPokemons = deckCards.filter(c =>
+    c && c.supertype === 'pokemon' && Array.isArray(c.subtypes) &&
+    (c.subtypes.includes('Stage 1') || c.subtypes.includes('Stage 2'))
+  );
+  const energyCards = deckCards.filter(c => c && c.supertype === 'energy');
+
+  searchModalState = {
+    mode: 'hilda',
+    cardInstanceId,
+    selectedDiscardIds: [],
+    selectedTargetId: null,
+    selectedTargetIds: [],
+    hildaSelection: { evoCardId: null, energyCardId: null }
+  };
+
+  const modal = document.getElementById('card-selection-modal');
+  const title = document.getElementById('card-selection-modal-title');
+  const body = document.getElementById('card-selection-modal-body');
+  if (!modal || !title || !body) return;
+
+  title.innerHTML = `🧢 鬥子：從牌庫選擇進化寶可夢與能量卡各 1 張`;
+
+  body.innerHTML = `
+    <div style="background: rgba(30, 41, 59, 0.7); border: 1px solid #475569; border-radius: 12px; padding: 12px;">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
+        <span style="font-weight: 800; font-size: 0.95rem; color: #a78bfa;">① 選擇 1 張【進化寶可夢卡】（1階進化 / 2階進化）</span>
+        <span style="color: #94a3b8; font-size: 0.82rem;">牌庫共 ${evoPokemons.length} 張</span>
+      </div>
+      ${evoPokemons.length === 0 ? `
+        <div style="padding: 10px; background: #1e293b; border-radius: 8px; color: #94a3b8; text-align: center; font-size: 0.85rem;">牌庫中目前沒有進化寶可夢卡</div>
+      ` : `
+        <div id="hilda-evo-grid" style="display: grid; grid-template-columns: repeat(auto-fill, minmax(105px, 1fr)); gap: 8px; max-height: 185px; overflow-y: auto; padding: 4px;">
+          ${evoPokemons.map(c => `
+            <div class="ub-card-choice hilda-evo-item" id="hilda-evo-${c.instanceId}" onclick="selectHildaTarget('evoCardId', '${c.instanceId}')" style="cursor: pointer; position: relative; border-radius: 8px; border: 2px solid #334155; background: #0f172a; padding: 6px; text-align: center; user-select: none;">
+              <div style="height: 84px; display: flex; align-items: center; justify-content: center; background: #1e293b; border-radius: 6px; margin-bottom: 4px;">
+                <span style="font-size: 1.8rem;">🐉</span>
+              </div>
+              <div style="font-size: 0.78rem; font-weight: bold; color: #f8fafc; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${c.name}</div>
+              <div style="font-size: 0.68rem; color: #a78bfa;">${c.hp ? `HP ${c.hp}` : '進化寶可夢'}</div>
+              <div class="hilda-badge" style="display: none; position: absolute; top: 4px; right: 4px; background: #8b5cf6; color: #fff; font-size: 0.62rem; font-weight: bold; padding: 2px 5px; border-radius: 4px;">✓ 已選</div>
+            </div>
+          `).join('')}
+        </div>
+      `}
+    </div>
+
+    <div style="background: rgba(30, 41, 59, 0.7); border: 1px solid #475569; border-radius: 12px; padding: 12px;">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
+        <span style="font-weight: 800; font-size: 0.95rem; color: #38bdf8;">② 選擇 1 張【能量卡】（基本能量或特殊能量皆可）</span>
+        <span style="color: #94a3b8; font-size: 0.82rem;">牌庫共 ${energyCards.length} 張</span>
+      </div>
+      ${energyCards.length === 0 ? `
+        <div style="padding: 10px; background: #1e293b; border-radius: 8px; color: #94a3b8; text-align: center; font-size: 0.85rem;">牌庫中目前沒有能量卡</div>
+      ` : `
+        <div id="hilda-en-grid" style="display: grid; grid-template-columns: repeat(auto-fill, minmax(105px, 1fr)); gap: 8px; max-height: 185px; overflow-y: auto; padding: 4px;">
+          ${energyCards.map(c => `
+            <div class="ub-card-choice hilda-en-item" id="hilda-en-${c.instanceId}" onclick="selectHildaTarget('energyCardId', '${c.instanceId}')" style="cursor: pointer; position: relative; border-radius: 8px; border: 2px solid #334155; background: #0f172a; padding: 6px; text-align: center; user-select: none;">
+              <div style="height: 84px; display: flex; align-items: center; justify-content: center; background: #1e293b; border-radius: 6px; margin-bottom: 4px;">
+                <span style="font-size: 1.8rem;">⚡</span>
+              </div>
+              <div style="font-size: 0.78rem; font-weight: bold; color: #f8fafc; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${c.name}</div>
+              <div style="font-size: 0.68rem; color: #38bdf8;">${(c.subtypes && c.subtypes.includes('Special')) ? '特殊能量' : '基本能量'}</div>
+              <div class="hilda-badge" style="display: none; position: absolute; top: 4px; right: 4px; background: #0ea5e9; color: #fff; font-size: 0.62rem; font-weight: bold; padding: 2px 5px; border-radius: 4px;">✓ 已選</div>
+            </div>
+          `).join('')}
+        </div>
+      `}
+    </div>
+  `;
+
+  updateHildaUI();
+  modal.classList.add('active');
+}
+
+function selectHildaTarget(key, cId) {
+  if (!searchModalState.hildaSelection) return;
+  searchModalState.hildaSelection[key] = (searchModalState.hildaSelection[key] === cId) ? null : cId;
+  updateHildaUI();
+}
+
+function updateHildaUI() {
+  const sel = searchModalState.hildaSelection || {};
+  const evoGrid = document.getElementById('hilda-evo-grid');
+  if (evoGrid) {
+    evoGrid.querySelectorAll('.hilda-evo-item').forEach(el => {
+      const cId = el.id.replace('hilda-evo-', '');
+      const isSel = sel.evoCardId === cId;
+      el.style.borderColor = isSel ? '#8b5cf6' : '#334155';
+      el.style.background = isSel ? 'rgba(139, 92, 246, 0.2)' : '#0f172a';
+      const b = el.querySelector('.hilda-badge');
+      if (b) b.style.display = isSel ? 'block' : 'none';
+    });
+  }
+  const enGrid = document.getElementById('hilda-en-grid');
+  if (enGrid) {
+    enGrid.querySelectorAll('.hilda-en-item').forEach(el => {
+      const cId = el.id.replace('hilda-en-', '');
+      const isSel = sel.energyCardId === cId;
+      el.style.borderColor = isSel ? '#0ea5e9' : '#334155';
+      el.style.background = isSel ? 'rgba(14, 165, 233, 0.2)' : '#0f172a';
+      const b = el.querySelector('.hilda-badge');
+      if (b) b.style.display = isSel ? 'block' : 'none';
+    });
+  }
+  const count = [sel.evoCardId, sel.energyCardId].filter(Boolean).length;
+  const confirmBtn = document.getElementById('card-selection-confirm-btn');
+  if (confirmBtn) {
+    confirmBtn.disabled = false;
+    confirmBtn.className = 'btn btn-primary';
+    confirmBtn.style.background = 'linear-gradient(135deg, #8b5cf6, #6d28d9)';
+    confirmBtn.style.color = '#fff';
+    confirmBtn.textContent = count > 0
+      ? `🧢 確認將已選 ${count} 張卡牌加入手牌並重洗牌庫`
+      : `🧢 確認不拿取並重洗牌庫`;
+    confirmBtn.onclick = confirmHildaAction;
+  }
+}
+
+function confirmHildaAction() {
+  const sel = searchModalState.hildaSelection || {};
+  const payload = {
+    cardInstanceId: searchModalState.cardInstanceId,
+    evoCardId: sel.evoCardId || null,
+    energyCardId: sel.energyCardId || null
+  };
+  sfx.playCard();
+  closeCardSelectionModal();
+  sendGameAction('play_supporter', payload);
 }
 
 // 小光 Modal：從牌庫選擇「基礎」「1階進化」「2階進化」寶可夢各 1 張加入手牌並重洗牌庫
@@ -3070,6 +3301,7 @@ function initP2PHost(roomCode, hostDeckSlot) {
       startP2PHeartbeat();
 
       conn.on('close', () => {
+        if (p2pConnection !== conn) return;
         updateP2PStatusUI('🟡 對手連線中斷，等待重連...', '#fbbf24');
       });
 
@@ -3241,71 +3473,6 @@ async function joinOnlineRoom(codeToJoin = null) {
       console.warn('Guest PeerJS error:', e);
     }
   }
-
-  function attachGuestP2PConnHandlers(conn, isRejoin, rCode, dSlot, joinBtn) {
-    p2pConnection = conn;
-    isP2PHost = false;
-
-    conn.on('open', () => {
-      p2pReconnecting = false;
-      updateP2PStatusUI('🟢 P2P 連線穩定', '#34d399');
-      startP2PHeartbeat();
-      if (isRejoin) {
-        conn.send({ type: 'rejoin' });
-      } else {
-        const myUser = JSON.parse(localStorage.getItem('ptcg_user') || '{}');
-        conn.send({
-          type: 'guest_join',
-          roomCode: rCode,
-          deckSlot: dSlot,
-          guestName: myUser.name || '挑戰者'
-        });
-      }
-    });
-
-    conn.on('close', () => {
-      if (currentGameId && currentGameId.startsWith('p2p_room_') && (!currentGameState || currentGameState.status !== 'finished')) {
-        attemptP2PReconnect();
-      }
-    });
-
-    conn.on('error', () => {
-      p2pReconnecting = false;
-      if (currentGameId && currentGameId.startsWith('p2p_room_')) {
-        updateP2PStatusUI('🟡 連線異常，點「同步盤面」重連', '#fbbf24');
-      }
-    });
-
-    conn.on('data', (data) => {
-      if (!data || typeof data !== 'object') return;
-      if (data.type === 'ping') {
-        try { conn.send({ type: 'pong', ts: data.ts }); } catch (e) {}
-        return;
-      }
-      if (data.type === 'pong') {
-        updateP2PStatusUI('🟢 P2P 連線穩定', '#34d399');
-        return;
-      }
-      if (p2pActionRetryTimer) {
-        clearTimeout(p2pActionRetryTimer);
-        p2pActionRetryTimer = null;
-      }
-      if (data.type === 'game_start') {
-        if (joinBtn) {
-          joinBtn.disabled = false;
-          joinBtn.textContent = '🚪 輸入代碼加入對戰';
-        }
-        onRoomGameStart(data.gameId, 1, data.state);
-      } else if (data.type === 'state') {
-        updateP2PStatusUI('🟢 P2P 連線穩定', '#34d399');
-        currentGameState = data.state;
-        renderGameState(data.state);
-      } else if (data.type === 'error' && data.message) {
-        alert('操作提示：' + data.message);
-      }
-    });
-  }
-  window.attachGuestP2PConnHandlers = attachGuestP2PConnHandlers;
 
   // 2. Local Backend Server Fallback
   try {

@@ -822,6 +822,30 @@ assert(recoveredMon, '超級巨牙鯊ex應成功回到手牌');
 assert.strictEqual(recoveredMon.damage, 0, '回到手牌的寶可夢傷害應歸零');
 console.log('✓ 「好友寶芬」與「夜間擔架」規則驗證全數通過！');
 
+console.log('\n[Test 22] 測試支援者卡「鬥子」（從牌庫選擇進化寶可夢卡與能量卡各 1 張加入手牌並重洗牌庫）...');
+const hildaGame = new PTCGGame(
+  'hilda_test',
+  { name: '玩家A', deck: { cardEntries: [] } },
+  { name: '玩家B', deck: { cardEntries: [] } }
+);
+const hP0 = hildaGame.players[0];
+hildaGame.turnNumber = 2;
+hildaGame.activePlayerIndex = 0;
+hP0.hand = [
+  { instanceId: 'hilda_1', id: 'hilda_supporter', name: '鬥子', supertype: 'trainer', subtypes: ['Supporter'] }
+];
+hP0.deck = [
+  { instanceId: 'h_basic', name: '拉魯拉絲', supertype: 'pokemon', subtypes: ['Basic'], hp: 70 },
+  { instanceId: 'h_evo', name: '超級沙奈朵ex', supertype: 'pokemon', subtypes: ['Stage 2', 'ex'], hp: 360 },
+  { instanceId: 'h_en', name: '感應超能量', supertype: 'energy', subtypes: ['Special'], energyType: 'Psychic' }
+];
+const hRes = hildaGame.playSupporter(0, 'hilda_1', { evoCardId: 'h_evo', energyCardId: 'h_en' });
+assert(hRes.success, '使用鬥子應成功');
+assert.strictEqual(hP0.hand.length, 2, '鬥子應將選取的進化寶可夢與能量卡各 1 張加入手牌');
+assert(hP0.hand.some(c => c.instanceId === 'h_evo') && hP0.hand.some(c => c.instanceId === 'h_en'), '超級沙奈朵ex與感應超能量應皆在手牌中');
+assert.strictEqual(hP0.deck.length, 1, '牌庫應僅剩 1 張拉魯拉絲');
+console.log('✓ 「鬥子」選擇進化寶可夢與能量卡各 1 張加入手牌驗證全數通過！');
+
 console.log('\n=================================================');
 console.log('🎉 所有單元測試與 PTCG 遊戲規則規範皆 100% 通過！');
 console.log('=================================================');

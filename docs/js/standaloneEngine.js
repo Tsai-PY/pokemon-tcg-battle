@@ -2893,13 +2893,14 @@ function findCardByName(rawName) {
       cur.hand.push(cur.deck.shift());
       this.log(`${cur.name} 抽了 1 張卡牌（剩餘牌庫：${cur.deck.length} 張）。`);
 
-      // 即時重新渲染畫面
-      if (window.renderGameState) {
+      // 僅在單機對電腦模式自動觸發 renderGameState；P2P 模式由 gameClient 統一先送給對手再重繪
+      const isVsAi = this.players[0].isAi || this.players[1].isAi;
+      if (isVsAi && window.renderGameState) {
         window.renderGameState(this.getState(0));
       }
 
       if (cur.isAi) {
-        setTimeout(() => this.runAiTurn(), 1200);
+        setTimeout(() => this.runAiTurn(), 900);
       }
     }
 
@@ -3626,6 +3627,44 @@ function findCardByName(rawName) {
           p.hand.push(...p.deck.splice(0, drawCount));
         }
         this.log(`🌸「莉莉艾」：${p.name} 從牌庫抽了 ${drawCount} 張卡，使手牌補充至 ${p.hand.length} 張（上限 ${targetHand} 張）！`);
+      } else if (supp.id === 'hilda_supporter' || (supp.name && supp.name.includes('鬥子'))) {
+        const isEvoPokemon = (c) =>
+          c && c.supertype === 'pokemon' && Array.isArray(c.subtypes) &&
+          (c.subtypes.includes('Stage 1') || c.subtypes.includes('Stage 2'));
+        const isEnergyCard = (c) => c && c.supertype === 'energy';
+        const hasExplicit = params && (('evoCardId' in params) || ('energyCardId' in params));
+        const pickedNames = [];
+
+        let evoIdx = -1;
+        if (params && params.evoCardId) {
+          evoIdx = p.deck.findIndex(c => c.instanceId === params.evoCardId && isEvoPokemon(c));
+        } else if (!hasExplicit) {
+          evoIdx = p.deck.findIndex(isEvoPokemon);
+        }
+        if (evoIdx !== -1) {
+          const evo = p.deck.splice(evoIdx, 1)[0];
+          p.hand.push(evo);
+          pickedNames.push(evo.name);
+        }
+
+        let enIdx = -1;
+        if (params && params.energyCardId) {
+          enIdx = p.deck.findIndex(c => c.instanceId === params.energyCardId && isEnergyCard(c));
+        } else if (!hasExplicit) {
+          enIdx = p.deck.findIndex(isEnergyCard);
+        }
+        if (enIdx !== -1) {
+          const en = p.deck.splice(enIdx, 1)[0];
+          p.hand.push(en);
+          pickedNames.push(en.name);
+        }
+
+        p.deck = this._shuffle(p.deck);
+        if (pickedNames.length > 0) {
+          this.log(`🧢「鬥子」：${p.name} 從牌庫選擇了「${pickedNames.join('」、「')}」給對手看過後加入手牌，並重洗牌庫！`);
+        } else {
+          this.log(`🧢「鬥子」：${p.name} 檢索牌庫後未加入卡牌，並重洗牌庫。`);
+        }
       } else {
         const draw = p.deck.splice(0, Math.min(3, p.deck.length));
         p.hand.push(...draw);
@@ -3877,41 +3916,48 @@ function findCardByName(rawName) {
       if (this.activePlayerIndex !== 1) return;
       const ai = this.players[1];
 
-      // 1. 放置基礎寶可夢到備戰區
-      const bInHand = ai.hand.find(c => c.supertype === 'pokemon' && c.subtypes && c.subtypes.includes('Basic'));
-      if (bInHand && ai.bench.length < 5) this.playBasic(1, bInHand.instanceId);
+      try {
+        // 1. 放置基礎寶可夢到備戰區
+        const bInHand = ai.hand.find(c => c.supertype === 'pokemon' && c.subtypes && c.subtypes.includes('Basic'));
+        if (bInHand && ai.bench.length < 5) this.playBasic(1, bInHand.instanceId);
 
-      // 2. 附加能量卡
-      if (!ai.turnFlags.energyAttached) {
-        const e = ai.hand.find(c => c.supertype === 'energy');
-        if (e && ai.active) this.attachEnergy(1, e.instanceId, 'active');
-      }
+        // 2. 附加能量卡
+        if (!ai.turnFlags.energyAttached) {
+          const e = ai.hand.find(c => c.supertype === 'energy');
+          if (e && ai.active) this.attachEnergy(1, e.instanceId, 'active');
+        }
 
-      // 附加道具卡
-      const toolInHand = ai.hand.find(c => (c.subtypes && c.subtypes.includes('Tool')) || (c.name && c.name.includes('護符')));
-      if (toolInHand && ai.active && !ai.active.attachedTool) {
-        this.attachTool(1, toolInHand.instanceId, 'active');
-      }
+        // 附加道具卡
+        const toolInHand = ai.hand.find(c => (c.subtypes && c.subtypes.includes('Tool')) || (c.name && c.name.includes('護符')));
+        if (toolInHand && ai.active && !ai.active.attachedTool) {
+          this.attachTool(1, toolInHand.instanceId, 'active');
+        }
 
-      // 3. 攻擊或結束回合（第一回合先攻依規則不可使出招式，直接結束回合換玩家回合）
-      const aiStatus = ai.active ? (ai.active.statusConditions || []) : [];
-      if (this.turnNumber > 1 && ai.active && !aiStatus.includes('paralyzed') && !aiStatus.includes('asleep')) {
-        const attacks = ai.active.attacks || [];
-        const usableAttacks = [];
-        attacks.forEach((at, idx) => {
-          if (checkEnergyCost(at.cost, ai.active.attachedEnergy).canPay) {
-            usableAttacks.push({ at, idx });
+        // 3. 攻擊或結束回合（第一回合先攻依規則不可使出招式，直接結束回合換玩家回合）
+        const aiStatus = ai.active ? (ai.active.statusConditions || []) : [];
+        if (this.turnNumber > 1 && ai.active && !aiStatus.includes('paralyzed') && !aiStatus.includes('asleep')) {
+          const attacks = ai.active.attacks || [];
+          const usableAttacks = [];
+          attacks.forEach((at, idx) => {
+            if (checkEnergyCost(at.cost, ai.active.attachedEnergy).canPay) {
+              usableAttacks.push({ at, idx });
+            }
+          });
+          if (usableAttacks.length > 0) {
+            usableAttacks.sort((a, b) => (b.at.damage || 0) - (a.at.damage || 0));
+            this.attack(1, usableAttacks[0].idx);
+          } else {
+            this.log(`⚠️ 電腦的「${ai.active.name}」目前能量尚未滿足任何招式啟動條件。`);
+            this.nextTurn();
           }
-        });
-        if (usableAttacks.length > 0) {
-          usableAttacks.sort((a, b) => (b.at.damage || 0) - (a.at.damage || 0));
-          this.attack(1, usableAttacks[0].idx);
         } else {
-          this.log(`⚠️ 電腦的「${ai.active.name}」目前能量尚未滿足任何招式啟動條件。`);
           this.nextTurn();
         }
-      } else {
-        this.nextTurn();
+      } catch (err) {
+        console.error('AI turn recovered from error:', err);
+        if (this.status !== 'finished' && this.activePlayerIndex === 1) {
+          this.nextTurn();
+        }
       }
 
       // 即時重新渲染戰鬥盤畫面
