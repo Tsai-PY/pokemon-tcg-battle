@@ -846,6 +846,40 @@ assert(hP0.hand.some(c => c.instanceId === 'h_evo') && hP0.hand.some(c => c.inst
 assert.strictEqual(hP0.deck.length, 1, '牌庫應僅剩 1 張拉魯拉絲');
 console.log('✓ 「鬥子」選擇進化寶可夢與能量卡各 1 張加入手牌驗證全數通過！');
 
+console.log('\n[Test 23] 測試傑拉奧拉 招式【閃電急襲】（使用後將這隻寶可夢身上附加的能量卡全部丟棄）...');
+const zeraGame = new PTCGGame(
+  'zera_test',
+  { name: '玩家A', deck: { cardEntries: [] } },
+  { name: '玩家B', deck: { cardEntries: [] } }
+);
+const zP0 = zeraGame.players[0];
+const zP1 = zeraGame.players[1];
+zeraGame.turnNumber = 2;
+zeraGame.activePlayerIndex = 0;
+zP0.active = {
+  instanceId: 'zera_1',
+  id: 'zeraora_lightning',
+  name: '傑拉奧拉',
+  supertype: 'pokemon',
+  subtypes: ['Basic'],
+  types: ['Lightning'],
+  hp: 100,
+  attacks: [{ name: '閃電急襲', cost: ['Lightning', 'Lightning', 'Lightning'], damage: 210 }],
+  attachedEnergy: [
+    { instanceId: 'ze_1', name: '基本雷能量', supertype: 'energy', energyType: 'Lightning' },
+    { instanceId: 'ze_2', name: '基本雷能量', supertype: 'energy', energyType: 'Lightning' },
+    { instanceId: 'ze_3', name: '基本雷能量', supertype: 'energy', energyType: 'Lightning' },
+    { instanceId: 'ze_4', name: '基本雷能量', supertype: 'energy', energyType: 'Lightning' }
+  ]
+};
+zP1.active = { instanceId: 'z_opp', name: '超級快龍ex', supertype: 'pokemon', subtypes: ['Stage 2', 'ex'], types: ['Dragon'], hp: 370, damage: 0, attachedEnergy: [] };
+zP0.discard = [];
+const zRes = zeraGame.attack(0, 0);
+assert(zRes.success, '傑拉奧拉使出閃電急襲應成功');
+assert.strictEqual(zP0.active.attachedEnergy.length, 0, '使出閃電急襲後，傑拉奧拉身上所有能量卡應全部丟棄');
+assert.strictEqual(zP0.discard.length, 4, '被丟棄的 4 張能量卡應進入棄牌區');
+console.log('✓ 傑拉奧拉【閃電急襲】使用後丟棄全部能量驗證全數通過！');
+
 console.log('\n=================================================');
 console.log('🎉 所有單元測試與 PTCG 遊戲規則規範皆 100% 通過！');
 console.log('=================================================');

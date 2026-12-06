@@ -3491,7 +3491,7 @@ async function createOnlineRoom() {
     displayCode.textContent = roomCode;
 
     // Direct Join Link (works on same wifi / internet; 附帶版本號強制繞過 iPad Safari HTML 快取)
-    const joinUrl = `${window.location.origin}${window.location.pathname}?room=${roomCode}&v=20261206_09`;
+    const joinUrl = `${window.location.origin}${window.location.pathname}?room=${roomCode}&v=20261206_10`;
     qrImg.src = `https://api.qrserver.com/v1/create-qr-code/?size=240x240&data=${encodeURIComponent(joinUrl)}`;
 
     infoBox.style.display = 'block';

@@ -3814,6 +3814,15 @@ function findCardByName(rawName) {
         p.active.statusConditions = [];
         this.log(`✨「奇蹟之力」：解除了「${p.active.name}」身上的所有特殊狀態！`);
       }
+      if (at.name === '閃電急襲') {
+        if (Array.isArray(p.active.attachedEnergy) && p.active.attachedEnergy.length > 0) {
+          const discCount = p.active.attachedEnergy.length;
+          while (p.active.attachedEnergy.length > 0) {
+            p.discard.push(p.active.attachedEnergy.pop());
+          }
+          this.log(`⚡「閃電急襲」：已將「${p.active.name}」身上附加的 ${discCount} 張能量卡全部丟棄至棄牌區！`);
+        }
+      }
       if (at.name === '舔舔捕捉') {
         const isFirePokemonOrBasicFireEnergy = (c) =>
           (c.supertype === 'pokemon' && Array.isArray(c.types) && c.types.includes('Fire')) ||
