@@ -168,6 +168,8 @@ let p2pConnection = null;
 let isP2PHost = false;
 let p2pGame = null;
 let p2pRoomCode = null;
+let currentHostedRoomCode = null;
+let roomWaitPollingTimer = null;
 let p2pHeartbeatTimer = null;
 let p2pActionRetryTimer = null;
 let p2pReconnecting = false;
@@ -363,6 +365,51 @@ function attemptP2PReconnect() {
     clearTimeout(guardTimer);
     p2pReconnecting = false;
   }
+}
+
+function onRoomGameStart(gameId, playerIndex, initialState = null) {
+  if (roomWaitPollingTimer) {
+    clearInterval(roomWaitPollingTimer);
+    roomWaitPollingTimer = null;
+  }
+
+  // Reset host waiting box
+  const infoBox = document.getElementById('room-created-info');
+  const btnCreate = document.getElementById('btn-do-create-room');
+  if (infoBox) infoBox.style.display = 'none';
+  if (btnCreate) {
+    btnCreate.style.display = 'block';
+    btnCreate.disabled = false;
+    btnCreate.textContent = '⚡ 建立對戰房間並產生代號與 QR 碼';
+  }
+
+  currentGameId = gameId;
+  currentPlayerIndex = playerIndex;
+  currentGameState = initialState;
+
+  switchView('view-battle');
+  // 若已建立 P2P WebRTC 直連，跳過無效的 WebSocket 連線與 REST 輪詢，避免阻塞與延遲
+  if (!(p2pConnection && p2pConnection.open)) {
+    initGameWebSocket(currentGameId);
+  } else {
+    stopBattlePolling();
+  }
+
+  if (initialState) {
+    renderGameState(initialState);
+  } else {
+    // Fetch initial state
+    fetch(`/api/games/${gameId}`)
+      .then(res => res.json())
+      .then(d => {
+        if (d.success) {
+          currentGameState = d.state;
+          renderGameState(d.state);
+        }
+      });
+  }
+
+  try { sfx.playFanfare(); } catch (e) {}
 }
 
 function attachGuestP2PConnHandlers(conn, isRejoin, rCode, dSlot, joinBtn) {
@@ -3409,9 +3456,6 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   // Mode Selection Cards & Online Room Handlers
-let currentHostedRoomCode = null;
-let roomWaitPollingTimer = null;
-
 async function createOnlineRoom() {
   const token = localStorage.getItem('ptcg_token');
   const deckSlot = parseInt(document.getElementById('match-player-deck-select').value, 10) || 1;
@@ -3447,7 +3491,7 @@ async function createOnlineRoom() {
     displayCode.textContent = roomCode;
 
     // Direct Join Link (works on same wifi / internet; 附帶版本號強制繞過 iPad Safari HTML 快取)
-    const joinUrl = `${window.location.origin}${window.location.pathname}?room=${roomCode}&v=20261206_08`;
+    const joinUrl = `${window.location.origin}${window.location.pathname}?room=${roomCode}&v=20261206_09`;
     qrImg.src = `https://api.qrserver.com/v1/create-qr-code/?size=240x240&data=${encodeURIComponent(joinUrl)}`;
 
     infoBox.style.display = 'block';
@@ -3780,50 +3824,8 @@ async function loadOpenRoomsList() {
   } catch (e) {}
 }
 
-function onRoomGameStart(gameId, playerIndex, initialState = null) {
-  if (roomWaitPollingTimer) {
-    clearInterval(roomWaitPollingTimer);
-    roomWaitPollingTimer = null;
-  }
-
-  // Reset host waiting box
-  const infoBox = document.getElementById('room-created-info');
-  const btnCreate = document.getElementById('btn-do-create-room');
-  if (infoBox) infoBox.style.display = 'none';
-  if (btnCreate) {
-    btnCreate.style.display = 'block';
-    btnCreate.disabled = false;
-    btnCreate.textContent = '⚡ 建立對戰房間並產生代號與 QR 碼';
-  }
-
-  currentGameId = gameId;
-  currentPlayerIndex = playerIndex;
-  currentGameState = initialState;
-
-  switchView('view-battle');
-  // 若已建立 P2P WebRTC 直連，跳過無效的 WebSocket 連線與 REST 輪詢，避免阻塞與延遲
-  if (!(p2pConnection && p2pConnection.open)) {
-    initGameWebSocket(currentGameId);
-  } else {
-    stopBattlePolling();
-  }
-
-  if (initialState) {
-    renderGameState(initialState);
-  } else {
-    // Fetch initial state
-    fetch(`/api/games/${gameId}`)
-      .then(res => res.json())
-      .then(d => {
-        if (d.success) {
-          currentGameState = d.state;
-          renderGameState(d.state);
-        }
-      });
-  }
-
-  sfx.playFanfare();
-}
+  // Expose joinOnlineRoom globally for inline onclick buttons
+  window.joinOnlineRoom = joinOnlineRoom;
 
   // Hook up mode selector and online room buttons
   document.querySelectorAll('.mode-card').forEach(card => {
@@ -3885,6 +3887,7 @@ function onRoomGameStart(gameId, playerIndex, initialState = null) {
 });
 
 // Expose globally for StandaloneEngine and UI callbacks
+window.onRoomGameStart = onRoomGameStart;
 window.renderGameState = renderGameState;
 window.startBattlePolling = startBattlePolling;
 window.stopBattlePolling = stopBattlePolling;
