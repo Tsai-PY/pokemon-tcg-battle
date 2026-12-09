@@ -2,10 +2,24 @@
 <html lang="zh-TW">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
   <title>寶可夢紙牌（PTCG）對戰系統</title>
-  <link rel="stylesheet" href="css/style.css?v=20261114_01">
-  <link rel="stylesheet" href="css/playmat.css?v=20261114_01">
+
+  <!-- iOS / iPadOS & PWA App Configuration -->
+  <meta name="application-name" content="PTCG 對戰">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="PTCG 對戰">
+  <meta name="theme-color" content="#0f172a">
+  <meta name="format-detection" content="telephone=no">
+  <link rel="manifest" href="manifest.json?v=20261209_01">
+  <link rel="apple-touch-icon" sizes="180x180" href="icons/apple-touch-icon.png">
+  <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
+  <link rel="icon" type="image/png" sizes="512x512" href="icons/icon-512.png">
+
+  <link rel="stylesheet" href="css/style.css?v=20261209_01">
+  <link rel="stylesheet" href="css/playmat.css?v=20261209_01">
 </head>
 <body>
 
@@ -809,13 +823,22 @@
   <!-- Scripts -->
   <script src="js/vendor/peerjs.min.js"></script>
   <script>if (typeof Peer === 'undefined') { document.write('<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"><\/script>'); }</script>
-  <script src="js/standaloneEngine.js?v=20261206_10"></script>
-  <script src="js/cardAssets.js?v=20261206_10"></script>
-  <script src="js/cardLibrary.js?v=20261206_10"></script>
-  <script src="js/deckBuilder.js?v=20261206_10"></script>
-  <script src="js/admin.js?v=20261206_10"></script>
-  <script src="js/gameClient.js?v=20261206_10"></script>
-  <script src="js/deviceSync.js?v=20261206_10"></script>
-  <script src="js/app.js?v=20261206_10"></script>
+  <script src="js/standaloneEngine.js?v=20261209_01"></script>
+  <script src="js/cardAssets.js?v=20261209_01"></script>
+  <script src="js/cardLibrary.js?v=20261209_01"></script>
+  <script src="js/deckBuilder.js?v=20261209_01"></script>
+  <script src="js/admin.js?v=20261209_01"></script>
+  <script src="js/gameClient.js?v=20261209_01"></script>
+  <script src="js/deviceSync.js?v=20261209_01"></script>
+  <script src="js/app.js?v=20261209_01"></script>
+  <script>
+    if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
+      window.addEventListener('load', () => {
+        navigator.serviceWorker.register('./sw.js?v=20261209_01').catch((err) => {
+          console.warn('ServiceWorker registration skipped:', err);
+        });
+      });
+    }
+  </script>
 </body>
 </html>
