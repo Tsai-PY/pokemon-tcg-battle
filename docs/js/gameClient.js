@@ -618,6 +618,7 @@ function stripStateForP2P(state) {
       bench: (p.bench || []).map(b => stripCardForP2P(b)),
       hand: (p.hand || []).map(h => stripCardForP2P(h)),
       handCount: p.handCount,
+      koDuringLastOpponentTurn: Boolean(p.koDuringLastOpponentTurn),
       turnFlags: p.turnFlags
     }))
   };
@@ -1118,6 +1119,15 @@ function inspectCard(card, location, slotIndex = null) {
         } else {
           actionsHtml += `<button class="btn btn-primary" onclick="openNightStretcherModal('${card.instanceId}')" style="font-weight: 800; background: linear-gradient(135deg, #06b6d4, #0284c7); color: #fff;">🛏️ 使用夜間擔架（從棄牌區選 1 張寶可夢或基本能量加入手牌）</button>`;
         }
+      } else if (card.id === 'unfair_stamp_red' || card.id === 'red_card' || (card.name && card.name.includes('紅牌'))) {
+        const oppPrizes = (currentGameState.players[1 - currentPlayerIndex] && typeof currentGameState.players[1 - currentPlayerIndex].prizeCount === 'number')
+          ? currentGameState.players[1 - currentPlayerIndex].prizeCount
+          : 6;
+        if (oppPrizes <= 3) {
+          actionsHtml += `<button class="btn btn-warning" onclick="doPlayItem('${card.instanceId}')" style="font-weight: 800; background: linear-gradient(135deg, #ef4444, #b91c1c); color: #fff; box-shadow: 0 0 12px rgba(239, 68, 68, 0.5);">🟥 使用${card.name}（對手手牌洗回牌庫下方並改抽 3 張）</button>`;
+        } else {
+          actionsHtml += `<button class="btn btn-secondary" disabled style="opacity: 0.65; cursor: not-allowed;">🟥 ${card.name}（對手剩餘獎賞卡需 ≤ 3 張，目前對手剩餘 ${oppPrizes} 張）</button>`;
+        }
       } else {
         actionsHtml += `<button class="btn btn-primary" onclick="doPlayItem('${card.instanceId}')">🎒 使用此物品卡</button>`;
       }
@@ -1165,7 +1175,7 @@ function inspectCard(card, location, slotIndex = null) {
     }
   }
 
-  // 場上（戰鬥場或備戰區）點擊花舞鳥ex：顯示【特性：激動渦輪】發動按鈕
+  // 場上（戰鬥場或備戰區）點擊花舞鳥ex / 吉雉雞ex：顯示特性發動按鈕
   if ((location === 'self_active' || location === 'self_bench') && isMyTurn && currentGameState.status !== 'finished') {
     const isOricorio = card.id === 'oricorio_ex' || (card.name && card.name.includes('花舞鳥ex')) || (card.ability && card.ability.name === '激動渦輪');
     if (isOricorio) {
@@ -1173,6 +1183,19 @@ function inspectCard(card, location, slotIndex = null) {
         actionsHtml += `<button class="btn btn-warning" onclick="openExcitedTurboModal()" style="font-weight: 800; background: linear-gradient(135deg, #f97316, #dc2626); color: #fff; box-shadow: 0 0 12px rgba(249, 115, 22, 0.5);">🔥 發動特性【激動渦輪】（從手牌貼基本火能量至備戰區火寶可夢・不限次數）</button>`;
       } else {
         actionsHtml += `<button class="btn btn-secondary" disabled style="opacity: 0.65; cursor: not-allowed;">🔥 特性【激動渦輪】（場上需有火屬性「超級進化寶可夢ex」才可發動）</button>`;
+      }
+    }
+
+    const isFezandipiti = card.id === 'fezandipiti_ex' || (card.name && card.name.includes('吉雉雞ex')) || (card.ability && (card.ability.name === '扭轉乾坤' || card.ability.name === '逆轉情勢'));
+    if (isFezandipiti) {
+      const usedThisTurn = Boolean(player.turnFlags && player.turnFlags.flipTheScriptUsed);
+      const koTriggered = Boolean(player.koDuringLastOpponentTurn);
+      if (koTriggered && !usedThisTurn) {
+        actionsHtml += `<button class="btn btn-warning" onclick="doUseFlipTheScript()" style="font-weight: 800; background: linear-gradient(135deg, #a855f7, #6d28d9); color: #fff; box-shadow: 0 0 14px rgba(168, 85, 247, 0.6);">🔄 發動特性【扭轉乾坤】（從自己的牌庫抽出 3 張卡・每回合限 1 次）</button>`;
+      } else if (usedThisTurn) {
+        actionsHtml += `<button class="btn btn-secondary" disabled style="opacity: 0.65; cursor: not-allowed;">🔄 特性【扭轉乾坤】（本回合已經使用過，無法再次使用）</button>`;
+      } else {
+        actionsHtml += `<button class="btn btn-secondary" disabled style="opacity: 0.65; cursor: not-allowed;">🔄 特性【扭轉乾坤】（上個對手的回合需有自己的寶可夢【昏厥】才可使用）</button>`;
       }
     }
   }
@@ -2199,6 +2222,12 @@ function doUseExcitedTurbo(energyCardId, benchIndex) {
   closeCardActionModal();
   sfx.playCard();
   sendGameAction('use_ability', { abilityId: 'excited_turbo', energyCardId, benchIndex });
+}
+
+function doUseFlipTheScript() {
+  closeCardActionModal();
+  sfx.playCard();
+  sendGameAction('use_ability', { abilityId: 'flip_the_script' });
 }
 
 function openExcitedTurboModal() {
@@ -3491,7 +3520,7 @@ async function createOnlineRoom() {
     displayCode.textContent = roomCode;
 
     // Direct Join Link (works on same wifi / internet; 附帶版本號強制繞過 iPad Safari HTML 快取)
-    const joinUrl = `${window.location.origin}${window.location.pathname}?room=${roomCode}&v=20261209_01`;
+    const joinUrl = `${window.location.origin}${window.location.pathname}?room=${roomCode}&v=20261211_01`;
     qrImg.src = `https://api.qrserver.com/v1/create-qr-code/?size=240x240&data=${encodeURIComponent(joinUrl)}`;
 
     infoBox.style.display = 'block';

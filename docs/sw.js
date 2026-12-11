@@ -1,5 +1,5 @@
 // PTCG Battle System PWA Service Worker
-const CACHE_NAME = 'ptcg-pwa-v20261209-01';
+const CACHE_NAME = 'ptcg-pwa-v20261211-01';
 const CORE_ASSETS = [
   './',
   './index.html',

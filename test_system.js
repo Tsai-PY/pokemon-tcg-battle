@@ -880,6 +880,95 @@ assert.strictEqual(zP0.active.attachedEnergy.length, 0, '使出閃電急襲後�
 assert.strictEqual(zP0.discard.length, 4, '被丟棄的 4 張能量卡應進入棄牌區');
 console.log('✓ 傑拉奧拉【閃電急襲】使用後丟棄全部能量驗證全數通過！');
 
+console.log('\n[Test 24] 測試吉雉雞ex 特性【扭轉乾坤】（上個對手回合有己方寶可夢昏厥時抽 3 張、每回合限 1 次）...');
+const fezGame = new PTCGGame(
+  'fez_test',
+  { name: '玩家A', deck: { cardEntries: [] } },
+  { name: '玩家B', deck: { cardEntries: [] } }
+);
+const fP0 = fezGame.players[0];
+const fP1 = fezGame.players[1];
+fezGame.turnNumber = 2;
+fezGame.activePlayerIndex = 0;
+fP0.active = { instanceId: 'f_a0', name: '小火龍', supertype: 'pokemon', subtypes: ['Basic'], hp: 70, damage: 0, attachedEnergy: [] };
+fP0.bench = [
+  { instanceId: 'f_fez1', id: 'fezandipiti_ex', name: '吉雉雞ex', supertype: 'pokemon', subtypes: ['Basic', 'ex'], hp: 210, isEx: true, attachedEnergy: [] },
+  { instanceId: 'f_fez2', id: 'fezandipiti_ex', name: '吉雉雞ex', supertype: 'pokemon', subtypes: ['Basic', 'ex'], hp: 210, isEx: true, attachedEnergy: [] }
+];
+fP0.hand = [];
+fP0.deck = Array.from({ length: 10 }, (_, i) => ({ instanceId: `fd_${i}`, name: `牌${i}`, supertype: 'energy' }));
+fP1.active = { instanceId: 'f_a1', name: '噴火龍ex', supertype: 'pokemon', subtypes: ['Stage 2', 'ex'], hp: 330, attacks: [{ name: '重擊', cost: [], damage: 100 }], attachedEnergy: [] };
+fP1.prizes = Array.from({ length: 6 }, (_, i) => ({ instanceId: `fpz_${i}` }));
+fP1.deck = Array.from({ length: 10 }, (_, i) => ({ instanceId: `fd1_${i}`, name: `對牌${i}`, supertype: 'energy' }));
+
+// 1. 尚無己方寶可夢昏厥時不可使用扭轉乾坤
+const fezFailNoKo = fezGame.useAbility(0, { abilityId: 'flip_the_script' });
+assert(!fezFailNoKo.success, '上個對手回合無己方寶可夢昏厥時應不可使用扭轉乾坤');
+
+// 2. 輪到對手 (P1) 攻擊並擊倒 P0 的小火龍，回合自動切回 P0
+fezGame.nextTurn(); // now P1 turn
+const koAtk = fezGame.attack(1, 0);
+assert(koAtk.success, '對手擊倒小火龍應成功');
+assert.strictEqual(fezGame.activePlayerIndex, 0, '擊倒後回合應切回玩家A');
+assert.strictEqual(fP0.koDuringLastOpponentTurn, true, '應記錄上個對手回合有己方寶可夢昏厥');
+const handBeforeFez = fP0.hand.length;
+
+// 3. 玩家A發動吉雉雞ex【扭轉乾坤】抽出 3 張卡
+const fezOk = fezGame.useAbility(0, { abilityId: 'flip_the_script' });
+assert(fezOk.success, '昏厥後的己方回合發動扭轉乾坤應成功');
+assert.strictEqual(fP0.hand.length, handBeforeFez + 3, '扭轉乾坤應從牌庫抽出 3 張卡');
+
+// 4. 同回合即使場上有第 2 隻吉雉雞ex，也不可再使用第 2 次扭轉乾坤
+const fezTwiceFail = fezGame.useAbility(0, { abilityId: 'flip_the_script' });
+assert(!fezTwiceFail.success, '同回合不可再使用其他扭轉乾坤');
+console.log('✓ 吉雉雞ex 特性【扭轉乾坤】昏厥觸發、抽 3 張與同回合限 1 次驗證全數通過！');
+
+console.log('\n[Test 25] 測試物品卡「紅牌 / 特殊紅牌」（對手獎賞卡 ≤ 3 張才可使用，對手手牌洗回牌庫下方並抽 3 張）...');
+const redCardGame = new PTCGGame(
+  'redcard_test',
+  { name: '玩家A', deck: { cardEntries: [] } },
+  { name: '玩家B', deck: { cardEntries: [] } }
+);
+const redP0 = redCardGame.players[0];
+const redP1 = redCardGame.players[1];
+redCardGame.turnNumber = 2;
+redCardGame.activePlayerIndex = 0;
+redP0.hand = [
+  { instanceId: 'red_1', id: 'unfair_stamp_red', name: '特殊紅牌', supertype: 'trainer', subtypes: ['Item'] }
+];
+redP1.prizes = Array.from({ length: 4 }, (_, i) => ({ instanceId: `redpz_${i}` }));
+redP1.hand = [
+  { instanceId: 'rh_1', name: '手牌1' },
+  { instanceId: 'rh_2', name: '手牌2' },
+  { instanceId: 'rh_3', name: '手牌3' },
+  { instanceId: 'rh_4', name: '手牌4' },
+  { instanceId: 'rh_5', name: '手牌5' }
+];
+redP1.deck = [
+  { instanceId: 'rd_top1', name: '頂牌1' },
+  { instanceId: 'rd_top2', name: '頂牌2' },
+  { instanceId: 'rd_top3', name: '頂牌3' },
+  { instanceId: 'rd_top4', name: '頂牌4' }
+];
+
+// 1. 對手剩餘 4 張獎賞卡（>3）時不可使用
+const redFail = redCardGame.playItem(0, 'red_1');
+assert(!redFail.success, '對手剩餘獎賞卡大於 3 張時應不可使用紅牌');
+assert.strictEqual(redP0.hand.length, 1, '使用失敗時紅牌應保留於手牌');
+
+// 2. 對手剩餘 3 張獎賞卡（≤3）時可使用：原本 5 張手牌放回牌庫下方，從牌庫上方抽 3 張
+redP1.prizes.pop(); // 剩 3 張
+const redOk = redCardGame.playItem(0, 'red_1');
+assert(redOk.success, '對手剩餘獎賞卡為 3 張時應可使用紅牌');
+assert.strictEqual(redP1.hand.length, 3, '對手應從牌庫抽出 3 張卡');
+assert.deepStrictEqual(
+  redP1.hand.map(c => c.instanceId),
+  ['rd_top1', 'rd_top2', 'rd_top3'],
+  '原本手牌應放回牌庫下方，因此抽出的應是原本牌庫最上方的 3 張卡'
+);
+assert.strictEqual(redP1.deck.length, 6, '對手牌庫應為原本剩餘 1 張 + 放回底部的 5 張 = 6 張');
+console.log('✓ 物品卡「紅牌 / 特殊紅牌」獎賞卡 ≤ 3 條件、洗回牌庫下方與抽 3 張驗證全數通過！');
+
 console.log('\n=================================================');
 console.log('🎉 所有單元測試與 PTCG 遊戲規則規範皆 100% 通過！');
 console.log('=================================================');

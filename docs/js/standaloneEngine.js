@@ -1936,14 +1936,14 @@
     hp: 210,
     types: ['Darkness'],
     isEx: true,
-    ability: { name: '逆轉情勢', text: '在上個對手的回合若自己的寶可夢氣絕了，可在自己的回合從牌庫抽3張卡。' },
+    ability: { name: '扭轉乾坤', text: '在上個對手的回合，若自己的寶可夢【昏厥】了，則在自己的回合時可使用1次。從自己的牌庫抽出3張卡。在這個回合，若已經使出了其他的「扭轉乾坤」，則這個特性無法使用。' },
     attacks: [{ name: '殘酷箭', cost: ['Colorless', 'Colorless', 'Colorless'], damage: 100, text: '對手的1隻寶可夢受到100點傷害。' }],
     weakness: { type: 'Fighting', value: '×2' },
     retreatCost: 1
   },
   { id: 'energy_retrieval', name: '能量回收', supertype: 'trainer', subtypes: ['Item'], text: '從自己的棄牌區選擇最多2張基本能量卡，在給對手看過後加入手牌。' },
   { id: 'energy_recycler', name: '能量回收器', supertype: 'trainer', subtypes: ['Item'], text: '從自己的棄牌區選擇最多5張基本能量卡，在給對手看過後放回牌庫並重洗。' },
-  { id: 'unfair_stamp_red', name: '特殊紅牌', supertype: 'trainer', subtypes: ['Item'], text: '只有在對手剩餘獎賞卡為3張以下時可使用，對手將手牌放回牌庫重洗並改抽3張。' },
+  { id: 'unfair_stamp_red', name: '特殊紅牌', supertype: 'trainer', subtypes: ['Item'], text: '這張卡只有在對手剩餘獎賞卡的張數為3張以下時才可使用。對手將對手自己的手牌全部翻回反面並重洗，放回牌庫下方。然後，對手從牌庫抽出3張卡。' },
   { id: 'precious_trolley', name: '貴重手推車', supertype: 'trainer', subtypes: ['Item', 'ACE SPEC'], isAceSpec: true, text: '從自己的牌庫選擇任意數量的基礎寶可夢放置於備戰區，並且重洗牌庫。' },
   { id: 'poke_pad', name: '寶可平板', supertype: 'trainer', subtypes: ['Item'], text: '從自己的牌庫選擇1張寶可夢卡（「擁有規則的寶可夢」除外）加入手牌，並且重洗牌庫。' },
   { id: 'night_stretcher', name: '夜間擔架', supertype: 'trainer', subtypes: ['Item'], text: '從自己的棄牌區選擇1張寶可夢卡或者基本能量卡加入手牌。' },
@@ -2869,16 +2869,18 @@ function findCardByName(rawName) {
 
     nextTurn() {
       if (this.status === 'finished') return;
+      const endingPlayer = this.players[this.activePlayerIndex];
       this.processPokemonCheckup(this.activePlayerIndex);
       if (this.status === 'finished') {
         if (window.renderGameState) window.renderGameState(this.getState(0));
         return;
       }
 
+      endingPlayer.koDuringLastOpponentTurn = false;
       this.turnNumber++;
       this.activePlayerIndex = 1 - this.activePlayerIndex;
       const cur = this.players[this.activePlayerIndex];
-      cur.turnFlags = { energyAttached: false, supporterPlayed: false, retreated: false, attacked: false };
+      cur.turnFlags = { energyAttached: false, supporterPlayed: false, retreated: false, attacked: false, flipTheScriptUsed: false };
 
       this.log(`----------------------------------------`);
       this.log(`【第 ${this.turnNumber} 回合】輪到 ${cur.name}！`);
@@ -2966,6 +2968,9 @@ function findCardByName(rawName) {
         const effectiveMaxHp = active.hp + (active.maxHpBonus || 0);
         if (active.damage >= effectiveMaxHp) {
           this.log(`💀【昏厥！】「${active.name}」因持續異常狀態傷害倒下了！`);
+          if (idx !== endingPlayerIndex) {
+            owner.koDuringLastOpponentTurn = true;
+          }
           const toDiscard = [active, ...(active.attachedEnergy || [])];
           if (active.attachedTool) toDiscard.push(active.attachedTool);
           owner.discard.push(...toDiscard);
@@ -3069,6 +3074,35 @@ function findCardByName(rawName) {
         if (!Array.isArray(target.attachedEnergy)) target.attachedEnergy = [];
         target.attachedEnergy.push(energyCard);
         this.log(`🔥【特性：激動渦輪】${p.name} 發動「花舞鳥ex」的特性，將手牌的「${energyCard.name}」附於備戰區火寶可夢「${target.name}」身上（目前已有 ${target.attachedEnergy.length} 個能量）！`);
+        return { success: true };
+      }
+
+      if (abilityId === 'flip_the_script' || (params && (params.abilityName === '扭轉乾坤' || params.abilityName === '逆轉情勢'))) {
+        const myField = [p.active, ...(p.bench || [])].filter(Boolean);
+        const hasFezandipiti = myField.some(c =>
+          c.id === 'fezandipiti_ex' ||
+          (c.name && c.name.includes('吉雉雞ex')) ||
+          (c.ability && (c.ability.name === '扭轉乾坤' || c.ability.name === '逆轉情勢'))
+        );
+        if (!hasFezandipiti) {
+          return { success: false, message: '您的場上沒有「吉雉雞ex」，無法發動特性【扭轉乾坤】！' };
+        }
+        if (!p.koDuringLastOpponentTurn) {
+          return { success: false, message: '發動【扭轉乾坤】的條件未滿足：必須在上個對手的回合有自己的寶可夢【昏厥】才能使用！' };
+        }
+        if (p.turnFlags && p.turnFlags.flipTheScriptUsed) {
+          return { success: false, message: '這個回合已經使出過【扭轉乾坤】，每回合限使用 1 次！' };
+        }
+        if (p.deck.length === 0) {
+          return { success: false, message: '您的牌庫已經沒有牌可抽了！' };
+        }
+        const drawCount = Math.min(3, p.deck.length);
+        for (let i = 0; i < drawCount; i++) {
+          p.hand.push(p.deck.shift());
+        }
+        if (!p.turnFlags) p.turnFlags = {};
+        p.turnFlags.flipTheScriptUsed = true;
+        this.log(`🔄【特性：扭轉乾坤】${p.name} 發動「吉雉雞ex」的特性，從牌庫抽出了 ${drawCount} 張卡（剩餘牌庫：${p.deck.length} 張）！`);
         return { success: true };
       }
 
@@ -3261,6 +3295,28 @@ function findCardByName(rawName) {
         const cleanCard = { ...recovered, attachedEnergy: [], attachedTool: null, damage: 0, statusConditions: [], maxHpBonus: 0 };
         p.hand.push(cleanCard);
         this.log(`🛏️「夜間擔架」：${p.name} 從棄牌區選擇了「${cleanCard.name}」給對手看過後加入手牌！`);
+        return { success: true };
+      }
+
+      const isRedCard = previewItem.id === 'unfair_stamp_red' || previewItem.id === 'red_card' || (previewItem.name && previewItem.name.includes('紅牌'));
+      if (isRedCard) {
+        const opp = this.players[1 - pIdx];
+        if (opp.prizes.length > 3) {
+          return {
+            success: false,
+            message: `規則限制：「${previewItem.name}」只有在對手剩餘獎賞卡的張數為 3 張以下時才可使用（對手目前剩餘 ${opp.prizes.length} 張）！`
+          };
+        }
+        const item = p.hand.splice(idx, 1)[0];
+        p.discard.push(item);
+        const oppHandCount = opp.hand.length;
+        const returnedCards = this._shuffle(opp.hand.splice(0, opp.hand.length));
+        opp.deck.push(...returnedCards);
+        const drawCount = Math.min(3, opp.deck.length);
+        for (let i = 0; i < drawCount; i++) {
+          opp.hand.push(opp.deck.shift());
+        }
+        this.log(`🟥「${item.name}」：對手剩餘 ${opp.prizes.length} 張獎賞卡（≤3張）！${opp.name} 將原本的 ${oppHandCount} 張手牌翻回反面重洗放回牌庫下方，並從牌庫抽出 ${drawCount} 張卡！`);
         return { success: true };
       }
 
@@ -3887,6 +3943,7 @@ function findCardByName(rawName) {
 
         if (curHp <= 0) {
           this.log(`💀【昏厥！】對手的「${opp.active.name}」倒下了！`);
+          opp.koDuringLastOpponentTurn = true;
           const knockedOut = opp.active;
           const toDiscard = [knockedOut, ...(knockedOut.attachedEnergy || [])];
           if (knockedOut.attachedTool) toDiscard.push(knockedOut.attachedTool);
@@ -4014,6 +4071,7 @@ function findCardByName(rawName) {
           })),
           hand: idx === viewerIndex ? p.hand : p.hand.map(() => ({ hidden: true })),
           handCount: p.hand.length,
+          koDuringLastOpponentTurn: Boolean(p.koDuringLastOpponentTurn),
           turnFlags: p.turnFlags
         }))
       };
